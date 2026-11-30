@@ -2,6 +2,7 @@
 #define UNIAUDIO_H
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define UNIAUDIO_SAMPLE_RATE 22050u
@@ -29,6 +30,21 @@
 #define UNIAUDIO_PCM_MAX_LENGTH 0x7FFFFFFFu
 #define UNIAUDIO_PCM_FAIL 0xFFFFFFFFu
 #define UNIAUDIO_PCM_LOOP 1u
+
+// Streamed PCM voices play bytes the program pushes in at run time (pcmstream/pcmwrite). They use
+// one stream buffer that the program sizes at run time with uniaudio_pcm_alloc (pcmalloc) and frees
+// with uniaudio_pcm_unalloc (pcmunalloc); the VM starts with none. The buffer is a ring: when it
+// runs dry the voice plays silence and stays open until it is stopped. Only one streamed voice
+// plays at a time; opening another one replaces it. Set UNIAUDIO_PCM_STREAM_DISABLE to 1 to
+// compile streaming out.
+#ifndef UNIAUDIO_PCM_STREAM_DISABLE
+#define UNIAUDIO_PCM_STREAM_DISABLE 0
+#endif
+#if UNIAUDIO_PCM_VOICES > 0 && !UNIAUDIO_PCM_STREAM_DISABLE
+#define UNIAUDIO_PCM_STREAM_ENABLED 1
+#else
+#define UNIAUDIO_PCM_STREAM_ENABLED 0
+#endif
 
 #ifndef UNIAUDIO_READ_BYTE
 #ifdef READ_FLASH_BYTE
@@ -110,6 +126,8 @@ typedef struct
     uint32_t step_frac; // rate % UNIAUDIO_SAMPLE_RATE
     uint8_t volume;
     uint8_t loop;
+    uint8_t stream;  // 1 = streamed voice: reads the stream buffer, index is the read position
+    uint32_t count;  // bytes waiting in the stream buffer
 } UniaudioPcm;
 #endif
 
@@ -137,6 +155,10 @@ typedef struct
 #if UNIAUDIO_PCM_VOICES > 0
     UniaudioPcm pcm[UNIAUDIO_PCM_VOICES];
     uint32_t pcm_mask; // bit n set = voice n is playing
+#if UNIAUDIO_PCM_STREAM_ENABLED
+    uint8_t *stream_buf;  // heap ring buffer for streamed voices, NULL until pcmalloc
+    uint32_t stream_size; // its size in bytes
+#endif
 #endif
     uint8_t beep_active;
     uint32_t beep_phase;
@@ -387,6 +409,27 @@ static inline void uniaudio_advance_music(Uniaudio *audio)
     uniaudio_play_pattern(audio, next);
 }
 
+#if UNIAUDIO_PCM_VOICES > 0
+// A free voice, or else the one closest to finishing (looping and streamed voices never finish).
+static inline uint32_t uniaudio_pcm_pick(const Uniaudio *audio)
+{
+    uint32_t voice = UNIAUDIO_PCM_VOICES, best = 0;
+    for (uint32_t i = 0; i < UNIAUDIO_PCM_VOICES; i++)
+    {
+        const UniaudioPcm *v = &audio->pcm[i];
+        if (!v->data)
+            return i;
+        uint32_t remaining = (v->loop || v->stream) ? UINT32_MAX : v->length - v->index;
+        if (voice == UNIAUDIO_PCM_VOICES || remaining < best)
+        {
+            voice = i;
+            best = remaining;
+        }
+    }
+    return voice;
+}
+#endif
+
 // Starts a PCM clip (u8 samples, 128 = silence) read in place from `data`, which must stay
 // valid while it plays (program ROM). `rate` is the clip's sample rate in Hz, any integer
 // from 1 up to UNIAUDIO_SAMPLE_RATE * UNIAUDIO_PCM_MAX_STEP. A clip without UNIAUDIO_PCM_LOOP
@@ -400,23 +443,10 @@ static inline uint32_t uniaudio_pcm_play(Uniaudio *audio, const uint8_t *data, u
     if (!data || length == 0 || length > UNIAUDIO_PCM_MAX_LENGTH ||
         rate == 0 || rate > UNIAUDIO_SAMPLE_RATE * UNIAUDIO_PCM_MAX_STEP)
         return UNIAUDIO_PCM_FAIL;
-    uint32_t voice = UNIAUDIO_PCM_VOICES, best = 0;
-    for (uint32_t i = 0; i < UNIAUDIO_PCM_VOICES; i++)
-    {
-        const UniaudioPcm *v = &audio->pcm[i];
-        if (!v->data)
-        {
-            voice = i;
-            break;
-        }
-        uint32_t remaining = v->loop ? UINT32_MAX : v->length - v->index;
-        if (voice == UNIAUDIO_PCM_VOICES || remaining < best)
-        {
-            voice = i;
-            best = remaining;
-        }
-    }
+    uint32_t voice = uniaudio_pcm_pick(audio);
     UniaudioPcm *v = &audio->pcm[voice];
+    v->stream = 0;
+    v->count = 0;
     v->length = length;
     v->index = 0;
     v->frac = 0;
@@ -434,6 +464,123 @@ static inline uint32_t uniaudio_pcm_play(Uniaudio *audio, const uint8_t *data, u
     (void)rate;
     (void)volume;
     (void)flags;
+    return UNIAUDIO_PCM_FAIL;
+#endif
+}
+
+// Reserves the stream buffer (pcmalloc). Returns 1 when done, 0 when `bytes` is 0, a buffer
+// already exists, or the heap is full.
+static inline uint32_t uniaudio_pcm_alloc(Uniaudio *audio, uint32_t bytes)
+{
+#if UNIAUDIO_PCM_STREAM_ENABLED
+    if (bytes == 0 || audio->stream_buf)
+        return 0;
+    uint8_t *buf = (uint8_t *)malloc(bytes);
+    if (!buf)
+        return 0;
+    audio->stream_buf = buf;
+    audio->stream_size = bytes;
+    return 1;
+#else
+    (void)audio;
+    (void)bytes;
+    return 0;
+#endif
+}
+
+// Frees the stream buffer and stops the streamed voice (pcmunalloc). Returns 1 if a buffer was
+// allocated, else 0.
+static inline uint32_t uniaudio_pcm_unalloc(Uniaudio *audio)
+{
+#if UNIAUDIO_PCM_STREAM_ENABLED
+    if (!audio->stream_buf)
+        return 0;
+    for (uint32_t v = 0; v < UNIAUDIO_PCM_VOICES; v++)
+        if (audio->pcm[v].stream)
+        {
+            audio->pcm[v].data = NULL;
+            audio->pcm[v].stream = 0;
+            audio->pcm_mask &= ~(1u << v);
+        }
+    free(audio->stream_buf);
+    audio->stream_buf = NULL;
+    audio->stream_size = 0;
+    return 1;
+#else
+    (void)audio;
+    return 0;
+#endif
+}
+
+// Opens a streamed PCM voice at `rate` Hz (same range as uniaudio_pcm_play) on the stream buffer.
+// It plays whatever uniaudio_pcm_write has queued and plays silence while the buffer is empty.
+// Fails without a buffer (pcmalloc first). Any earlier streamed voice is stopped.
+// Returns the voice number or UNIAUDIO_PCM_FAIL.
+static inline uint32_t uniaudio_pcm_stream(Uniaudio *audio, uint32_t rate, uint32_t volume, uint32_t flags)
+{
+#if UNIAUDIO_PCM_STREAM_ENABLED
+    (void)flags;
+    if (rate == 0 || rate > UNIAUDIO_SAMPLE_RATE * UNIAUDIO_PCM_MAX_STEP || !audio->stream_buf)
+        return UNIAUDIO_PCM_FAIL;
+    for (uint32_t v = 0; v < UNIAUDIO_PCM_VOICES; v++)
+        if (audio->pcm[v].stream)
+        {
+            audio->pcm[v].data = NULL;
+            audio->pcm[v].stream = 0;
+            audio->pcm_mask &= ~(1u << v);
+        }
+    uint32_t voice = uniaudio_pcm_pick(audio);
+    UniaudioPcm *v = &audio->pcm[voice];
+    v->data = audio->stream_buf;
+    v->length = audio->stream_size;
+    v->index = 0;
+    v->frac = 0;
+    v->count = 0;
+    v->step_int = rate / UNIAUDIO_SAMPLE_RATE;
+    v->step_frac = rate % UNIAUDIO_SAMPLE_RATE;
+    v->volume = (uint8_t)(volume > 255u ? 255u : volume);
+    v->loop = 0;
+    v->stream = 1;
+    audio->pcm_mask |= 1u << voice;
+    return voice;
+#else
+    (void)audio;
+    (void)rate;
+    (void)volume;
+    (void)flags;
+    return UNIAUDIO_PCM_FAIL;
+#endif
+}
+
+// Queues up to `len` bytes (u8 samples) on the streamed voice. Returns how many bytes fit, which
+// is less than `len` when the buffer is nearly full, or UNIAUDIO_PCM_FAIL when `voice` is not a
+// streamed voice that is playing.
+static inline uint32_t uniaudio_pcm_write(Uniaudio *audio, uint32_t voice, const uint8_t *data, uint32_t len)
+{
+#if UNIAUDIO_PCM_STREAM_ENABLED
+    if (voice >= UNIAUDIO_PCM_VOICES || !data || !audio->pcm[voice].data || !audio->pcm[voice].stream)
+        return UNIAUDIO_PCM_FAIL;
+    UniaudioPcm *v = &audio->pcm[voice];
+    const uint32_t size = audio->stream_size;
+    uint32_t room = size - v->count;
+    if (len > room)
+        len = room;
+    uint32_t pos = v->index + v->count;
+    if (pos >= size)
+        pos -= size;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        audio->stream_buf[pos] = data[i];
+        if (++pos == size)
+            pos = 0;
+    }
+    v->count += len;
+    return len;
+#else
+    (void)audio;
+    (void)voice;
+    (void)data;
+    (void)len;
     return UNIAUDIO_PCM_FAIL;
 #endif
 }
@@ -539,6 +686,14 @@ static inline uint32_t uniaudio_command(Uniaudio *audio, uint8_t command, uint32
         if (a >= UNIAUDIO_PCM_VOICES)
             return UINT32_MAX;
         return audio->pcm[a].data ? 1u : 0u;
+    case 11: // pcmfree(voice): bytes the stream buffer can still accept; 0 without a buffer or stream
+#if UNIAUDIO_PCM_STREAM_ENABLED
+        if (!audio->stream_buf || a >= UNIAUDIO_PCM_VOICES || !audio->pcm[a].data || !audio->pcm[a].stream)
+            return 0;
+        return audio->stream_size - audio->pcm[a].count;
+#else
+        return 0;
+#endif
 #endif
     default:
         return UINT32_MAX;
@@ -798,6 +953,28 @@ static inline void uniaudio_render(Uniaudio *audio, int16_t *output, uint32_t sa
                 UniaudioPcm *pcm = &audio->pcm[v];
                 if (!pcm->data)
                     continue;
+#if UNIAUDIO_PCM_STREAM_ENABLED
+                if (pcm->stream)
+                {
+                    if (!pcm->count)
+                        continue; // buffer ran dry: silence until the program writes more
+                    mixed += ((int32_t)pcm->data[pcm->index] - 128) * (int32_t)pcm->volume;
+                    uint32_t used = pcm->step_int;
+                    pcm->frac += pcm->step_frac;
+                    if (pcm->frac >= UNIAUDIO_SAMPLE_RATE)
+                    {
+                        pcm->frac -= UNIAUDIO_SAMPLE_RATE;
+                        used++;
+                    }
+                    if (used > pcm->count)
+                        used = pcm->count;
+                    pcm->index += used;
+                    if (pcm->index >= pcm->length)
+                        pcm->index -= pcm->length;
+                    pcm->count -= used;
+                    continue;
+                }
+#endif
                 mixed += ((int32_t)UNIAUDIO_READ_BYTE(pcm->data + pcm->index) - 128) * (int32_t)pcm->volume;
                 pcm->index += pcm->step_int;
                 pcm->frac += pcm->step_frac;

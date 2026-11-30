@@ -217,6 +217,10 @@ enum OP_CODES
     OP_AUDIO_LOAD,       // copy audio data to the host - parameters: regkind(1), regindex(1), regaddr(1), reglen(1), source(1), regresult(1)
     OP_TILEMAP = 0x80,   // draw a scrolling tilemap from a ROM/RAM map and tile sheet; 12 parameter words live in RAM at desc_addr (see ulvm_tilemap) - parameters: desc_addr(4)
     OP_PCM_PLAY,         // start a PCM clip from ROM in audio mode 3; result is the voice or 255 - parameters: regaddr(1), reglen(1), regrate(1), regvolume(1), regflags(1), regresult(1)
+    OP_PCM_STREAM,       // open a streamed PCM voice in audio mode 3; result is the voice or 255 - parameters: regrate(1), regvolume(1), regflags(1), regresult(1)
+    OP_PCM_WRITE,        // queue RAM bytes on a streamed voice; result is the byte count or 0xFFFFFFFF - parameters: regvoice(1), regaddr(1), reglen(1), regresult(1)
+    OP_PCM_ALLOC,        // reserve the stream buffer (audio mode 3); result 1 done, 0 no memory - parameters: regbytes(1), regresult(1)
+    OP_PCM_UNALLOC,      // free the stream buffer and stop its voice; result 1 if one was allocated - parameters: regresult(1)
     OP_NET_OPEN = 0x90,  // open a host network handle - parameters: regkind(1), reglocal(1), regremote(1), reghostaddr(1), regflags(1), regresult(1)
     OP_NET_STATUS,       // query a handle state - parameters: reghandle(1), regresult(1)
     OP_NET_SEND,         // send memory bytes through a handle - parameters: reghandle(1), regaddr(1), reglen(1), regresult(1)
@@ -234,6 +238,20 @@ enum OP_CODES
     OP_NET_DISCOVERY_COUNT, // parameters: regresult
     OP_NET_DISCOVERY_GET, // parameters: regindex, regnameaddr, reghostaddr, regportaddr, reggameidaddr, regresult
     OP_NET_LOCALPORT = 0xA0, // parameters: reghandle, regresult
+    OP_FS_OPEN = 0xA1,   // open a file; result is a handle or 0xFFFFFFFF - parameters: regpath, regmode, regresult
+    OP_FS_READ,          // read bytes into VM memory; result is the count - parameters: reghandle, regaddr, reglen, regresult
+    OP_FS_WRITE,         // write VM memory bytes to a file; result is the count - parameters: reghandle, regaddr, reglen, regresult
+    OP_FS_SEEK,          // move the file position; result is the new position - parameters: reghandle, regoffset, regwhence, regresult
+    OP_FS_SIZE,          // size of an open file - parameters: reghandle, regresult
+    OP_FS_CLOSE,         // close a file or directory handle - parameters: reghandle, regresult
+    OP_FS_DELETE,        // delete a file - parameters: regpath, regresult
+    OP_FS_RENAME,        // rename or move a file or directory - parameters: regfrom, regto, regresult
+    OP_FS_MKDIR,         // create a directory - parameters: regpath, regresult
+    OP_FS_RMDIR,         // remove an empty directory - parameters: regpath, regresult
+    OP_FS_STAT,          // result is 1 (file), 2 (directory) or 0xFFFFFFFF; writes the 4-byte big-endian size - parameters: regpath, regoutaddr, regresult
+    OP_FS_OPENDIR,       // open a directory for listing; result is a handle - parameters: regpath, regresult
+    OP_FS_READDIR,       // next entry name into VM memory; result is 0 (end), 1 (file) or 2 (directory) - parameters: reghandle, regnameaddr, regcap, regresult
+    OP_FS_LASTERROR,     // last filesystem error code - parameters: regresult
     OP_MEMCPY = 0x2D,    // copy VM memory to RAM or ROM to RAM; validates ranges before copying - parameters: regdst(1), regsrc(1), reglen(1), source(1) [0=RAM,1=ROM]
     OP_MEMSET,           // fill a VM memory range; validates the range before writing - parameters: regdst(1), regvalue(1), reglen(1)
     OP_FILL_SCREEN = 0x2F, // fill the active framebuffer - parameters: regcolor(1)
@@ -337,6 +355,7 @@ typedef struct UnilangVM UnilangVM;
 typedef void     (*vm_outputchar)(char c);
 typedef uint8_t  (*vm_readbyte)(uint32_t addr);
 typedef int      (*vm_isflagsupported)(uint8_t flag, uint8_t val);
+typedef void     (*vm_flagset)(uint8_t flag, uint8_t val);
 typedef void     (*vm_setpixel)(uint8_t x, uint8_t y, uint16_t color);
 typedef void     (*vm_fillrect_fast)(uint8_t x, uint8_t y, uint16_t w, uint16_t h, uint16_t color);
 typedef void     (*vm_blitrow_fast)(uint8_t x, uint8_t y, uint16_t count,
@@ -358,6 +377,16 @@ typedef int      (*vm_audio_load)(uint8_t kind, uint8_t index, const uint8_t *da
 // Start a PCM clip (u8 samples, 128 = silence) read in place from ROM, which stays valid while it plays.
 // Returns the voice number, or UINT32_MAX when it cannot be played.
 typedef uint32_t (*vm_pcm_play)(const uint8_t *data, uint32_t len, uint32_t rate, uint8_t volume, uint8_t flags);
+// Open a streamed PCM voice at `rate` Hz. Returns the voice number, or UINT32_MAX when none is available.
+typedef uint32_t (*vm_pcm_stream)(uint32_t rate, uint8_t volume, uint8_t flags);
+// Queue bytes (copied by the host, `data` points into VM RAM) on a streamed voice. Returns how many bytes
+// were accepted (0 when its buffer is full), or UINT32_MAX when `voice` is not a streamed voice.
+typedef uint32_t (*vm_pcm_write)(uint32_t voice, const uint8_t *data, uint32_t len);
+// Reserve a stream buffer of `bytes` bytes. Returns 1 when done, 0 when the host has no memory left
+// (or already holds a buffer). The VM starts with no buffer.
+typedef uint32_t (*vm_pcm_alloc)(uint32_t bytes);
+// Free the stream buffer and stop any voice using it. Returns 1 if a buffer was allocated, else 0.
+typedef uint32_t (*vm_pcm_unalloc)(void);
 
 #define ULVM_NET_MAX_HANDLES 8u
 #define ULVM_NET_MAX_BUFFER 2048u
@@ -366,6 +395,9 @@ typedef uint32_t (*vm_pcm_play)(const uint8_t *data, uint32_t len, uint32_t rate
 #define ULVM_NET_DEFAULT_LOCAL_PORT 0u
 #define ULVM_NET_OPEN_LISTEN 1u
 #define ULVM_NET_OPEN_BROADCAST 2u
+#define ULVM_NET_OPEN_TLS 4u
+#define ULVM_NET_MAX_PATH 128u
+#define ULVM_NET_MAX_URL 256u
 #define ULVM_NET_DISCOVERY_PORT 45678u
 #define ULVM_NET_MAX_HTTP_HEADERS 512u
 #define ULVM_NET_MAX_SESSIONS 8u
@@ -432,6 +464,7 @@ typedef struct ULVMNetHandle
     uint32_t timeout_ms;
     uint16_t frame_size;
     char http_headers[ULVM_NET_MAX_HTTP_HEADERS];
+    char url_path[ULVM_NET_MAX_PATH]; // path from an http(s):// URL given to netopen, used when nethttp gets ""
     uint8_t rx[ULVM_NET_MAX_BUFFER];
     uint32_t rx_len;
     uint8_t tx[ULVM_NET_MAX_BUFFER];
@@ -492,6 +525,70 @@ typedef struct ULVMNet
 #define ULVM_AUDIO_SFX_BYTES (4u + 32u * 2u)
 #define ULVM_AUDIO_MUSIC_BYTES 4u
 
+// Optional filesystem (flag 3, FLAG_FILESYSTEM). The host installs a ULVMFs with ULVM_set_fs and a
+// complete ULVMFsOps table. Paths are NUL-terminated VM RAM strings shorter than ULVM_FS_MAX_PATH;
+// the host decides what they mean (the desktop host hands them to the operating system as written,
+// so "..", "." and absolute paths work). Every ULVMFsOps function returns a value >= 0 on success,
+// or the negative of an ULVM_FS_ERR_* code. Small targets can lower ULVM_FS_MAX_PATH.
+#ifndef ULVM_FS_MAX_PATH
+#define ULVM_FS_MAX_PATH 256u
+#endif
+#define ULVM_FS_MAX_TRANSFER 2048u
+
+enum ULVM_FS_ERRORS
+{
+    ULVM_FS_ERR_NONE = 0,
+    ULVM_FS_ERR_INVALID_HANDLE,
+    ULVM_FS_ERR_BAD_ARGUMENT, // bad path, mode, or memory range
+    ULVM_FS_ERR_NOT_FOUND,
+    ULVM_FS_ERR_EXISTS,
+    ULVM_FS_ERR_LIMIT,        // out of handles or space
+    ULVM_FS_ERR_IO,
+    ULVM_FS_ERR_UNSUPPORTED,  // no filesystem, or flag 3 not enabled
+    ULVM_FS_ERR_NOT_EMPTY,
+    ULVM_FS_ERR_WRONG_TYPE    // file where a directory was needed, or the reverse
+};
+
+enum ULVM_FS_MODES
+{
+    ULVM_FS_READ = 1,
+    ULVM_FS_WRITE = 2,   // write at the file position; existing contents stay
+    ULVM_FS_APPEND = 4,  // every write goes to the end
+    ULVM_FS_CREATE = 8,  // create the file when it does not exist
+    ULVM_FS_TRUNC = 16   // empty the file when opening it for writing
+};
+
+enum ULVM_FS_TYPES
+{
+    ULVM_FS_TYPE_FILE = 1,
+    ULVM_FS_TYPE_DIR = 2
+};
+
+typedef struct ULVMFsOps
+{
+    int32_t (*open)(void *ctx, const char *path, uint32_t mode);                 // handle
+    int32_t (*read)(void *ctx, int32_t handle, uint8_t *buf, uint32_t len);       // bytes read
+    int32_t (*write)(void *ctx, int32_t handle, const uint8_t *buf, uint32_t len); // bytes written
+    int32_t (*seek)(void *ctx, int32_t handle, int32_t offset, uint32_t whence);  // whence 0 set, 1 current, 2 end; new position
+    int32_t (*size)(void *ctx, int32_t handle);
+    int32_t (*close)(void *ctx, int32_t handle);                                  // file or directory handle
+    int32_t (*remove)(void *ctx, const char *path);
+    int32_t (*rename)(void *ctx, const char *from, const char *to);
+    int32_t (*make_dir)(void *ctx, const char *path);
+    int32_t (*remove_dir)(void *ctx, const char *path);
+    int32_t (*stat)(void *ctx, const char *path, uint32_t *size);                 // ULVM_FS_TYPE_*
+    int32_t (*open_dir)(void *ctx, const char *path);                             // handle
+    int32_t (*read_dir)(void *ctx, int32_t handle, char *name, uint32_t cap);     // 0 end, else ULVM_FS_TYPE_*; NUL-terminated name
+    void (*shutdown)(void *ctx);                                                  // optional
+} ULVMFsOps;
+
+typedef struct ULVMFs
+{
+    const ULVMFsOps *ops;
+    void *ops_context;
+    uint32_t last_error;
+} ULVMFs;
+
 enum ULVM_AUDIO_COMMANDS
 {
     ULVM_AUDIO_SFX = 1,
@@ -503,7 +600,8 @@ enum ULVM_AUDIO_COMMANDS
     ULVM_AUDIO_STATUS,
     ULVM_AUDIO_PCM_STOP,      // audio mode 3 only
     ULVM_AUDIO_PCM_VOLUME,
-    ULVM_AUDIO_PCM_STATUS
+    ULVM_AUDIO_PCM_STATUS,
+    ULVM_AUDIO_PCM_FREE       // bytes a streamed voice can still accept
 };
 
 enum ULVM_AUDIO_DATA_KINDS
@@ -515,6 +613,7 @@ enum ULVM_AUDIO_DATA_KINDS
 #define ULVM_FLAG_NUM 16
 #define ULVM_FLAG_SIZE 4
 #define ULVM_FLAG_NETWORK 15u
+#define ULVM_FLAG_FILESYSTEM 3u
 
 #ifndef ULVM_MEM_SIZE
 #define ULVM_MEM_SIZE 64 // in bytes
@@ -548,6 +647,7 @@ struct UnilangVM
     const uint8_t *rom;      // optional flat bytecode (see ULVM_set_rom); NULL = use readbyte()
     uint32_t rom_size;
     vm_isflagsupported isflagsupported;
+    vm_flagset flagset;
     uint8_t graphics_mode;
 
     vm_setpixel setpixel;
@@ -569,7 +669,12 @@ struct UnilangVM
     vm_audio_command audio_command;
     vm_audio_load audio_load;
     vm_pcm_play pcm_play;
+    vm_pcm_stream pcm_stream;
+    vm_pcm_write pcm_write;
+    vm_pcm_alloc pcm_alloc;
+    vm_pcm_unalloc pcm_unalloc;
     ULVMNet *net;
+    ULVMFs *fs;
 
     uint32_t rand_state;
     uint16_t gfx_w, gfx_h;
@@ -645,6 +750,20 @@ static inline void ULVM_set_pcm(UnilangVM *vm, vm_pcm_play pcm_play)
     vm->pcm_play = pcm_play;
 }
 
+// Optional: streamed PCM voices for audio mode 3 (pcmstream, pcmwrite, pcmfree).
+static inline void ULVM_set_pcm_stream(UnilangVM *vm, vm_pcm_stream pcm_stream, vm_pcm_write pcm_write)
+{
+    vm->pcm_stream = pcm_stream;
+    vm->pcm_write = pcm_write;
+}
+
+// Optional: the stream buffer's memory (pcmalloc, pcmunalloc). Without it, pcmalloc returns 0.
+static inline void ULVM_set_pcm_buffer(UnilangVM *vm, vm_pcm_alloc pcm_alloc, vm_pcm_unalloc pcm_unalloc)
+{
+    vm->pcm_alloc = pcm_alloc;
+    vm->pcm_unalloc = pcm_unalloc;
+}
+
 static inline void ULVM_set_keyboard(UnilangVM *vm, vm_getkeyboard getkeyboard)
 {
     vm->getkeyboard = getkeyboard;
@@ -666,9 +785,35 @@ static inline void ULVM_set_flagsupport(UnilangVM *vm, vm_isflagsupported isflag
     vm->isflagsupported = isflagsupported;
 }
 
+// Host callback run when a program sets a flag (used to bring Wi-Fi up/down for flag 15).
+static inline void ULVM_set_flag_hook(UnilangVM *vm, vm_flagset flagset)
+{
+    vm->flagset = flagset;
+}
+
 static inline void ULVM_set_net(UnilangVM *vm, ULVMNet *net)
 {
     vm->net = net;
+}
+
+// Optional: filesystem (flag 3). `fs` must stay alive while the VM runs.
+static inline void ULVM_set_fs(UnilangVM *vm, ULVMFs *fs)
+{
+    vm->fs = fs;
+}
+
+static inline void ULVM_fs_set_ops(ULVMFs *fs, const ULVMFsOps *ops, void *context)
+{
+    if (!fs) return;
+    fs->ops = ops;
+    fs->ops_context = context;
+    fs->last_error = ULVM_FS_ERR_NONE;
+}
+
+static inline void ULVM_fs_shutdown(ULVMFs *fs)
+{
+    if (fs && fs->ops && fs->ops->shutdown)
+        fs->ops->shutdown(fs->ops_context);
 }
 
 static inline void ULVM_net_set_ops(ULVMNet *net, const ULVMNetOps *ops, void *context)
@@ -693,12 +838,98 @@ static inline const ULVMNetHandle *ulvm_net_get_handle(const ULVMNet *net, int h
     return &net->handles[handle];
 }
 
+// Splits "http://host[:port][/path]" or "https://host[:port][/path]" (also "[v6]" hosts) into a bare
+// host, a port (0 = none given), a path and the TLS flag. Returns 1 when `url` is a URL, 0 when it is
+// a plain host or address, -1 when it is a URL that does not fit or is malformed.
+static inline int ulvm_net_parse_url(const char *url, char *host, size_t host_cap,
+                                     uint16_t *port, char *path, size_t path_cap, uint32_t *tls)
+{
+    size_t skip;
+    if (!url) return 0;
+    if ((url[0] == 'h' || url[0] == 'H') && (url[1] == 't' || url[1] == 'T') &&
+        (url[2] == 't' || url[2] == 'T') && (url[3] == 'p' || url[3] == 'P'))
+    {
+        if (url[4] == ':' && url[5] == '/' && url[6] == '/') { skip = 7; *tls = 0; }
+        else if ((url[4] == 's' || url[4] == 'S') && url[5] == ':' && url[6] == '/' && url[7] == '/')
+        { skip = 8; *tls = ULVM_NET_OPEN_TLS; }
+        else return 0;
+    }
+    else return 0;
+    const char *p = url + skip;
+    size_t n = 0;
+    *port = 0;
+    path[0] = 0;
+    if (*p == '[')
+    {
+        p++;
+        while (*p && *p != ']') { if (n + 1 >= host_cap) return -1; host[n++] = *p++; }
+        if (*p != ']') return -1;
+        p++;
+    }
+    else
+        while (*p && *p != ':' && *p != '/' && *p != '?' && *p != '#')
+        { if (n + 1 >= host_cap) return -1; host[n++] = *p++; }
+    host[n] = 0;
+    if (n == 0) return -1;
+    if (*p == ':')
+    {
+        uint32_t value = 0, digits = 0;
+        p++;
+        while (*p >= '0' && *p <= '9') { value = value * 10u + (uint32_t)(*p - '0'); if (value > 65535u) return -1; p++; digits++; }
+        if (!digits || value == 0) return -1;
+        *port = (uint16_t)value;
+    }
+    if (*p == '/' || *p == '?')
+    {
+        size_t m = 0;
+        if (*p == '?') { if (m + 1 >= path_cap) return -1; path[m++] = '/'; }
+        while (*p && *p != '#')
+        { if (m + 1 >= path_cap) return -1; path[m++] = *p++; }
+        path[m] = 0;
+    }
+    else if (*p && *p != '#') return -1;
+    return 1;
+}
+
 static inline int ULVM_net_open(ULVMNet *net, uint8_t kind, uint16_t local_port,
                                 const char *remote_host, uint16_t remote_port, uint32_t flags)
 {
+    char url_host[ULVM_NET_MAX_HOST];
+    char url_path[ULVM_NET_MAX_PATH];
+    url_path[0] = 0;
     if (!net)
         return -1;
     if (kind < ULVM_NET_KIND_TCP || kind > ULVM_NET_KIND_HTTP)
+    {
+        net->last_error = ULVM_NET_ERR_BAD_KIND;
+        return -1;
+    }
+    if (remote_host && *remote_host)
+    {
+        uint32_t url_tls = 0;
+        uint16_t url_port = 0;
+        int is_url = ulvm_net_parse_url(remote_host, url_host, sizeof(url_host), &url_port,
+                                        url_path, sizeof(url_path), &url_tls);
+        if (is_url < 0)
+        {
+            net->last_error = ULVM_NET_ERR_NO_BUFFER;
+            return -1;
+        }
+        if (is_url > 0)
+        {
+            if (kind != ULVM_NET_KIND_HTTP)
+            {
+                net->last_error = ULVM_NET_ERR_BAD_KIND;
+                return -1;
+            }
+            remote_host = url_host;
+            flags |= url_tls;
+            if (url_port) remote_port = url_port;
+        }
+    }
+    if (kind == ULVM_NET_KIND_HTTP && remote_port == 0)
+        remote_port = (flags & ULVM_NET_OPEN_TLS) ? 443u : 80u;
+    if (kind != ULVM_NET_KIND_HTTP && (flags & ULVM_NET_OPEN_TLS))
     {
         net->last_error = ULVM_NET_ERR_BAD_KIND;
         return -1;
@@ -722,6 +953,7 @@ static inline int ULVM_net_open(ULVMNet *net, uint8_t kind, uint16_t local_port,
         slot->local_port = local_port;
         slot->remote_port = remote_port;
         slot->status = ULVM_NET_STATUS_READY;
+        memcpy(slot->url_path, url_path, sizeof(slot->url_path));
         if (remote_host && *remote_host)
         {
             if (strlen(remote_host) >= sizeof(slot->peer_host))
@@ -883,6 +1115,8 @@ static inline int ULVM_net_http_request(ULVMNet *net, int handle, uint8_t method
     { net->last_error = ULVM_NET_ERR_UNSUPPORTED; return -1; }
     if (!path || !headers || (!body && body_len) || body_len > ULVM_NET_MAX_TRANSFER)
     { net->last_error = ULVM_NET_ERR_NO_BUFFER; return -1; }
+    // An empty path means the one from the URL given to netopen (or "/" when it had none).
+    if (!path[0]) path = slot->url_path[0] ? slot->url_path : "/";
     int rc = net->ops->http_request(net->ops_context, slot, method, path, headers, body, body_len);
     net->last_error = rc > 0 ? ULVM_NET_ERR_NONE :
                       (slot->last_error ? slot->last_error : ULVM_NET_ERR_IO);
@@ -1742,6 +1976,40 @@ static inline int ulvm_mem_read_string(UnilangVM *vm, uint32_t addr, char *buf, 
     return 0;
 }
 
+static inline int ulvm_fs_ready(UnilangVM *vm)
+{
+    if (!vm->fs)
+        return 0;
+    const ULVMFsOps *ops = vm->fs->ops;
+    if (!ops || !ops->open || !ops->read || !ops->write || !ops->seek || !ops->size || !ops->close ||
+        !ops->remove || !ops->rename || !ops->make_dir || !ops->remove_dir || !ops->stat ||
+        !ops->open_dir || !ops->read_dir || ulvm_getflag(vm, ULVM_FLAG_FILESYSTEM) == 0)
+    {
+        vm->fs->last_error = ULVM_FS_ERR_UNSUPPORTED;
+        return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t ulvm_fs_fail(UnilangVM *vm, uint32_t error)
+{
+    vm->fs->last_error = error;
+    return UINT32_MAX;
+}
+
+static inline uint32_t ulvm_fs_finish(UnilangVM *vm, int32_t rc)
+{
+    if (rc < 0)
+        return ulvm_fs_fail(vm, (uint32_t)(-(int64_t)rc));
+    vm->fs->last_error = ULVM_FS_ERR_NONE;
+    return (uint32_t)rc;
+}
+
+static inline int ulvm_fs_path(UnilangVM *vm, uint32_t addr, char *buf)
+{
+    return ULVM_INBOUNDS(addr, 1) && ulvm_mem_read_string(vm, addr, buf, ULVM_FS_MAX_PATH);
+}
+
 /* Runs up to `budget` instructions (or until the program exits) and returns
    nonzero once the VM has halted. pc and the ROM pointer live in locals for the
    duration, so a large budget is much cheaper per instruction than calling
@@ -2106,6 +2374,24 @@ static inline void ulvm_tilemap(UnilangVM *vm, uint32_t d)
     [OP_BLIT] = &&ulvm_l_OP_BLIT, \
     [OP_TILEMAP] = &&ulvm_l_OP_TILEMAP, \
     [OP_PCM_PLAY] = &&ulvm_l_OP_PCM_PLAY, \
+    [OP_PCM_STREAM] = &&ulvm_l_OP_PCM_STREAM, \
+    [OP_PCM_WRITE] = &&ulvm_l_OP_PCM_WRITE, \
+    [OP_PCM_ALLOC] = &&ulvm_l_OP_PCM_ALLOC, \
+    [OP_PCM_UNALLOC] = &&ulvm_l_OP_PCM_UNALLOC, \
+    [OP_FS_OPEN] = &&ulvm_l_OP_FS_OPEN, \
+    [OP_FS_READ] = &&ulvm_l_OP_FS_READ, \
+    [OP_FS_WRITE] = &&ulvm_l_OP_FS_WRITE, \
+    [OP_FS_SEEK] = &&ulvm_l_OP_FS_SEEK, \
+    [OP_FS_SIZE] = &&ulvm_l_OP_FS_SIZE, \
+    [OP_FS_CLOSE] = &&ulvm_l_OP_FS_CLOSE, \
+    [OP_FS_DELETE] = &&ulvm_l_OP_FS_DELETE, \
+    [OP_FS_RENAME] = &&ulvm_l_OP_FS_RENAME, \
+    [OP_FS_MKDIR] = &&ulvm_l_OP_FS_MKDIR, \
+    [OP_FS_RMDIR] = &&ulvm_l_OP_FS_RMDIR, \
+    [OP_FS_STAT] = &&ulvm_l_OP_FS_STAT, \
+    [OP_FS_OPENDIR] = &&ulvm_l_OP_FS_OPENDIR, \
+    [OP_FS_READDIR] = &&ulvm_l_OP_FS_READDIR, \
+    [OP_FS_LASTERROR] = &&ulvm_l_OP_FS_LASTERROR, \
     [OP_SETPALETTE] = &&ulvm_l_OP_SETPALETTE, \
     [OP_SAVE] = &&ulvm_l_OP_SAVE, \
     [OP_LOAD] = &&ulvm_l_OP_LOAD, \
@@ -2340,6 +2626,8 @@ static inline int ULVM_run(UnilangVM *vm, uint32_t budget)
         uint8_t flag = (uint8_t)ULVM_NEXTBYTE();
         uint8_t val = (uint8_t)ULVM_NEXTBYTE();
         ulvm_setflag(vm, flag, val);
+        if (vm->flagset && flag == ULVM_FLAG_NETWORK)
+            vm->flagset(flag, val);
         if (flag == 0 && val != vm->graphics_mode)
         {
             if (val == 0)
@@ -2404,6 +2692,8 @@ static inline int ULVM_run(UnilangVM *vm, uint32_t budget)
             supported = 1;
         else if (flag == ULVM_FLAG_NETWORK)
             supported = vm->net != NULL && val == 1;
+        else if (flag == ULVM_FLAG_FILESYSTEM)
+            supported = vm->fs != NULL && vm->fs->ops != NULL && val == 1;
         else
             supported = vm->isflagsupported ? vm->isflagsupported(flag, val) : 0;
         ULVM_R(r) = supported ? 1u : 0u;
@@ -2425,7 +2715,7 @@ static inline int ULVM_run(UnilangVM *vm, uint32_t budget)
             ULVM_NEXT();
         }
 
-        char host_name[ULVM_NET_MAX_HOST];
+        char host_name[ULVM_NET_MAX_URL]; // room for a whole http(s):// URL; the bare host must still fit ULVM_NET_MAX_HOST
         host_name[0] = '\0';
         uint32_t host_addr = ULVM_R(host_reg);
         if (host_addr != 0 && (!ULVM_INBOUNDS(host_addr, 1) || !ulvm_mem_read_string(vm, host_addr, host_name, sizeof(host_name))))
@@ -2664,6 +2954,248 @@ static inline int ULVM_run(UnilangVM *vm, uint32_t budget)
         uint8_t result_reg = (uint8_t)ULVM_NEXTBYTE();
         ULVM_R(result_reg) = vm->net
             ? ULVM_net_localport(vm->net, (int)ULVM_R(handle_reg)) : UINT32_MAX;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_OPEN)
+    {
+        uint8_t rpath = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rmode = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX, mode = ULVM_R32(rmode);
+        char path[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rpath), path) || !(mode & 7u) || (mode & ~31u))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->open(vm->fs->ops_context, path, mode));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_READ)
+    {
+        uint8_t rhandle = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t raddr = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rlen = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t addr = ULVM_R32(raddr), len = ULVM_R32(rlen), result = UINT32_MAX;
+        if (ulvm_fs_ready(vm))
+        {
+            if (len > ULVM_FS_MAX_TRANSFER)
+                len = ULVM_FS_MAX_TRANSFER;
+            if (!ULVM_INBOUNDS(addr, len))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->read(vm->fs->ops_context,
+                                        (int32_t)ULVM_R32(rhandle), &vm->mem[addr], len));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_WRITE)
+    {
+        uint8_t rhandle = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t raddr = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rlen = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t addr = ULVM_R32(raddr), len = ULVM_R32(rlen), result = UINT32_MAX;
+        if (ulvm_fs_ready(vm))
+        {
+            if (len > ULVM_FS_MAX_TRANSFER)
+                len = ULVM_FS_MAX_TRANSFER;
+            if (!ULVM_INBOUNDS(addr, len))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->write(vm->fs->ops_context,
+                                        (int32_t)ULVM_R32(rhandle), &vm->mem[addr], len));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_SEEK)
+    {
+        uint8_t rhandle = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t roffset = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rwhence = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t whence = ULVM_R32(rwhence), result = UINT32_MAX;
+        if (ulvm_fs_ready(vm))
+        {
+            if (whence > 2u)
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->seek(vm->fs->ops_context,
+                                        (int32_t)ULVM_R32(rhandle), (int32_t)ULVM_R32(roffset), whence));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_SIZE)
+    {
+        uint8_t rhandle = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        if (ulvm_fs_ready(vm))
+            result = ulvm_fs_finish(vm, vm->fs->ops->size(vm->fs->ops_context, (int32_t)ULVM_R32(rhandle)));
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_CLOSE)
+    {
+        uint8_t rhandle = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        if (ulvm_fs_ready(vm))
+            result = ulvm_fs_finish(vm, vm->fs->ops->close(vm->fs->ops_context, (int32_t)ULVM_R32(rhandle)));
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_DELETE)
+    {
+        uint8_t rpath = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        char path[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rpath), path))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->remove(vm->fs->ops_context, path));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_RENAME)
+    {
+        uint8_t rfrom = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rto = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        char from[ULVM_FS_MAX_PATH], to[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rfrom), from) || !ulvm_fs_path(vm, ULVM_R32(rto), to))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->rename(vm->fs->ops_context, from, to));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_MKDIR)
+    {
+        uint8_t rpath = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        char path[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rpath), path))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->make_dir(vm->fs->ops_context, path));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_RMDIR)
+    {
+        uint8_t rpath = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        char path[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rpath), path))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->remove_dir(vm->fs->ops_context, path));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_STAT)
+    {
+        uint8_t rpath = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rout = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t out = ULVM_R32(rout), result = UINT32_MAX;
+        char path[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rpath), path) || !ULVM_INBOUNDS(out, 4u))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+            {
+                uint32_t size = 0;
+                int32_t type = vm->fs->ops->stat(vm->fs->ops_context, path, &size);
+                if (type >= 0)
+                {
+                    vm->mem[out] = (uint8_t)(size >> 24);
+                    vm->mem[out + 1u] = (uint8_t)(size >> 16);
+                    vm->mem[out + 2u] = (uint8_t)(size >> 8);
+                    vm->mem[out + 3u] = (uint8_t)size;
+                }
+                result = ulvm_fs_finish(vm, type);
+            }
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_OPENDIR)
+    {
+        uint8_t rpath = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = UINT32_MAX;
+        char path[ULVM_FS_MAX_PATH];
+        if (ulvm_fs_ready(vm))
+        {
+            if (!ulvm_fs_path(vm, ULVM_R32(rpath), path))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->open_dir(vm->fs->ops_context, path));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_READDIR)
+    {
+        uint8_t rhandle = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t raddr = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rcap = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t addr = ULVM_R32(raddr), cap = ULVM_R32(rcap), result = UINT32_MAX;
+        if (ulvm_fs_ready(vm))
+        {
+            if (cap == 0 || !ULVM_INBOUNDS(addr, cap))
+                result = ulvm_fs_fail(vm, ULVM_FS_ERR_BAD_ARGUMENT);
+            else
+                result = ulvm_fs_finish(vm, vm->fs->ops->read_dir(vm->fs->ops_context,
+                                        (int32_t)ULVM_R32(rhandle), (char *)&vm->mem[addr], cap));
+        }
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_FS_LASTERROR)
+    {
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        ULVM_R(rresult) = vm->fs ? vm->fs->last_error : (uint32_t)ULVM_FS_ERR_UNSUPPORTED;
         ULVM_NEXT();
     }
 
@@ -3580,6 +4112,56 @@ static inline int ULVM_run(UnilangVM *vm, uint32_t budget)
             voice = vm->pcm_play(vm->rom + addr, len, ULVM_R(rrate),
                                  (uint8_t)(volume > 255u ? 255u : volume), (uint8_t)ULVM_R(rflags));
         ULVM_R(rresult) = voice > 255u ? 255u : voice;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_PCM_STREAM)
+    {
+        uint8_t rrate = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rvolume = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rflags = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t volume = ULVM_R32(rvolume);
+        uint32_t voice = UINT32_MAX;
+        if (ulvm_getflag(vm, 2) == 3 && vm->pcm_stream)
+            voice = vm->pcm_stream(ULVM_R32(rrate), (uint8_t)(volume > 255u ? 255u : volume),
+                                   (uint8_t)ULVM_R(rflags));
+        ULVM_R(rresult) = voice > 255u ? 255u : voice;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_PCM_ALLOC)
+    {
+        uint8_t rbytes = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = 0;
+        if (ulvm_getflag(vm, 2) == 3 && vm->pcm_alloc && ULVM_R32(rbytes) > 0)
+            result = vm->pcm_alloc(ULVM_R32(rbytes)) ? 1u : 0u;
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_PCM_UNALLOC)
+    {
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t result = 0;
+        if (ulvm_getflag(vm, 2) == 3 && vm->pcm_unalloc)
+            result = vm->pcm_unalloc() ? 1u : 0u;
+        ULVM_R(rresult) = result;
+        ULVM_NEXT();
+    }
+
+    ULVM_CASE(OP_PCM_WRITE)
+    {
+        uint8_t rvoice = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t raddr = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rlen = (uint8_t)ULVM_NEXTBYTE();
+        uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
+        uint32_t addr = ULVM_R32(raddr), len = ULVM_R32(rlen);
+        uint32_t result = UINT32_MAX;
+        if (ulvm_getflag(vm, 2) == 3 && vm->pcm_write && ULVM_INBOUNDS(addr, len))
+            result = vm->pcm_write(ULVM_R32(rvoice), &vm->mem[addr], len);
+        ULVM_R(rresult) = result;
         ULVM_NEXT();
     }
 

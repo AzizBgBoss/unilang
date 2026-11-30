@@ -57,6 +57,9 @@ ULVM_set_palette(&vm, setpalette);       /* optional */
 ULVM_set_storage(&vm, save_block, load_block); /* optional */
 ULVM_set_audio(&vm, beep, audio_command, audio_load); /* optional */
 ULVM_set_pcm(&vm, pcm_play);             /* optional, audio mode 3 */
+ULVM_set_pcm_stream(&vm, pcm_stream, pcm_write); /* optional, audio mode 3 streaming */
+ULVM_set_pcm_buffer(&vm, pcm_alloc, pcm_unalloc); /* optional, audio mode 3 stream buffer */
+ULVM_set_fs(&vm, &fs);                   /* optional, filesystem (flag 3) */
 ```
 
 The callback typedefs and setters in `unilang.h` are authoritative for exact
@@ -103,7 +106,8 @@ medium; define atomicity and lifetime in that host's documentation.
 
 `audio_command` receives command IDs: 1 SFX, 2 music, 3 stop, 4 pause,
 5 resume, 6 master volume, 7 status, and in audio mode 3 also 8 PCM stop,
-9 PCM volume, 10 PCM status. `audio_load` receives one validated
+9 PCM volume, 10 PCM status and 11 PCM free (bytes the stream buffer can still
+accept, 0 without a buffer). `audio_load` receives one validated
 record at a time; a bank-loading opcode is expanded by the VM into per-record
 callbacks. SFX records are 68 bytes and music patterns are 4 bytes. `beep`
 is separate from the SFX/music commands.
@@ -133,6 +137,36 @@ callback is one call, `uniaudio_pcm_play(&engine, data, len, rate, volume,
 flags)`, made under the same lock as the other audio callbacks. A host with
 no PCM support just leaves the callback unset and `pcmplay` returns 255.
 
+PCM streaming (`pcmalloc`, `pcmunalloc`, `pcmstream`, `pcmwrite`, `pcmfree`) uses
+four callbacks. The VM starts with no stream buffer; the program reserves one with
+`pcmalloc`, so the host allocates memory only when a program asks for it:
+
+```c
+uint32_t pcm_stream(uint32_t rate, uint8_t volume, uint8_t flags);
+uint32_t pcm_write(uint32_t voice, const uint8_t *data, uint32_t len);
+uint32_t pcm_alloc(uint32_t bytes);   /* registered with ULVM_set_pcm_buffer */
+uint32_t pcm_unalloc(void);
+```
+
+`pcm_alloc` returns 1 when the buffer is reserved, or 0 if `bytes` is 0, a buffer
+already exists, or memory is short. `pcm_unalloc` frees the buffer and stops the
+streamed voice; it returns 1 if a buffer existed. `pcm_stream` opens a streamed
+voice on that buffer and returns its number (the VM reports values above 255 as
+255), or `UINT32_MAX` if there is no buffer. `pcm_write` receives a pointer into VM
+RAM and must copy the bytes, because the program reuses its buffer right away. It
+returns how many bytes it accepted (0 when full) or `UINT32_MAX` if `voice` is not
+a streamed voice. All of these are called only in audio mode 3, and `pcm_write`
+only with a range already checked against RAM. The free-space query arrives through
+`audio_command` as command 11 (`pcmfree`), which returns 0 without a buffer; stop,
+volume and status work as for clips. With `uniaudio.h` the callbacks are
+`uniaudio_pcm_alloc(&engine, bytes)`, `uniaudio_pcm_unalloc(&engine)`,
+`uniaudio_pcm_stream(&engine, rate, volume, flags)` and
+`uniaudio_pcm_write(&engine, voice, data, len)`. The engine owns the one heap
+buffer (`malloc`/`free`), so the host must call `uniaudio_pcm_unalloc` when a
+program stops or exits. All calls run under the same lock as the other audio
+callbacks. A host that leaves the callbacks unset makes `pcmalloc` return 0 and
+`pcmstream` return 255.
+
 [`C-interpreter/uniaudio.h`](../../C-interpreter/uniaudio.h) implements the
 reference four-channel synthesizer at 22050 Hz. It is an optional C header,
 not part of the VM's core. The host can implement another sound engine or omit
@@ -157,8 +191,11 @@ VM retains its deterministic in-memory UDP backend.
 
 The bundled backend in `unilang.h` is an in-memory UDP loopback. The SDL host
 uses `C-interpreter/net_sockets.h` for nonblocking TCP, UDP, and HTTP over TCP.
-It accepts numeric IPv4/IPv6 addresses only (no DNS or URL schemes). HTTP
-GET/POST requests use caller-provided RAM headers and bounded request bodies;
+It accepts numeric IPv4/IPv6 addresses, DNS names, and `http://` / `https://` URLs
+(the URL form carries the host, an optional port and the request path). HTTPS
+needs a build with `-DULVM_NET_TLS_OPENSSL` linked against OpenSSL, and
+fails with `NET_ERR_UNSUPPORTED` otherwise. HTTP GET/POST requests use
+caller-provided RAM headers and bounded request bodies;
 response headers are parsed for status and response bytes are read with
 `netrecv`. TCP listeners accept up to the remaining handle-table capacity.
 TCP_NODELAY, TCP length-prefix framing, timeouts, and UDP broadcast are
@@ -183,19 +220,31 @@ payload and `netrecv` consumes one frame. Start an HTTP request once, poll
 The VM does not enforce endpoint allowlists or application permissions. A host
 controls access by withholding `ULVM_set_net` or installing its own callbacks
 that restrict addresses, ports, and kinds. The SDL implementation accepts
-numeric addresses without an allowlist. TCP listeners bind all local
+numeric addresses and DNS names without an allowlist. TCP listeners bind all local
 interfaces, so only use them on trusted networks or add a host-side firewall
 rule. UDP discovery is opt-in, uses local-network broadcast only, and includes
 the game ID, advertised port, and public session name; never put secrets in
 these fields. The bundled discovery implementation does not use multicast.
-The HTTP client sends plaintext and does not support HTTPS/TLS, authentication
-helpers, DNS names, or URL parsing; do not send credentials or sensitive data.
+The HTTP client does not check credentials or provide authentication helpers.
+HTTPS on the desktop host verifies the server certificate and host name against
+the system trust store; set `SSL_CERT_FILE` or `SSL_CERT_DIR` if OpenSSL cannot
+find it (common on Windows). `-DULVM_NET_TLS_INSECURE` skips verification and
+is for testing only. Do not send secrets over an unverified connection.
 
-Supported endpoint syntax is a numeric IPv4 or IPv6 address supplied separately
-from the port. HTTP uses an origin-form path such as `/score`; `http://` and
-`https://` URL strings are not accepted. The in-memory reference backend
-implements UDP only; the SDL backend implements nonblocking TCP, UDP,
-plain-HTTP GET/POST, framing, broadcast discovery, and up to eight total handles.
+Endpoint syntax: `netopen(NET_HTTP, local, remote_port, host, flags)` takes
+either a bare host (numeric IPv4/IPv6 or a DNS name, with the port given
+separately) or a URL such as `https://example.com:8443/file.pcm`. A URL sets the
+scheme (`https://` implies TLS), port and default path; the request path in
+`nethttp` may be `""` to use the URL's path. Ports default to 80 for `http://`
+and 443 for `https://`. Redirects are not followed, and response headers are not
+exposed to the program. The in-memory reference backend implements UDP only;
+the SDL backend implements nonblocking TCP, UDP, HTTP and HTTPS GET/POST,
+framing, broadcast discovery, and up to eight total handles.
+
+The ESP32 host (`Documents/PlatformIO/Projects/uni/include/esp_net.h`) is
+separate from the desktop backend. It supports numeric IPv4 and DNS names over
+plain HTTP and TCP/UDP, but not TLS yet, so an `https://` URL or
+`NET_OPEN_TLS` fails with `NET_ERR_UNSUPPORTED` there.
 See the [network examples](../../examples/network/README.md) for runnable
 polling patterns and host/join samples.
 
@@ -203,6 +252,59 @@ The desktop interpreter leaves networking disabled by default. Pass `--net`
 after the bytecode filename to initialize the SDL socket backend. UDP datagrams
 are concatenated in the receive buffer, so applications must encode boundaries
 if they need to distinguish individual datagrams.
+
+## Optional filesystem
+
+The filesystem is flag 3. The VM validates arguments (path strings, RAM ranges,
+modes, transfer size) and passes simple requests to a table of functions that
+the host provides; the host decides where files really live.
+
+```c
+ULVMFs fs;
+ULVM_fs_set_ops(&fs, &my_ops, my_context);   /* ULVMFsOps table and a context pointer */
+ULVM_set_fs(&vm, &fs);                       /* fs must outlive the VM */
+...
+ULVM_fs_shutdown(&fs);                       /* calls ops->shutdown, if set */
+```
+
+`ULVMFsOps` in `unilang.h` is authoritative. Every function except `shutdown`
+must be set; if any is missing, the VM treats the filesystem as unsupported.
+Each function receives the context pointer first and returns a value `>= 0` on
+success or the negative of an `ULVM_FS_ERR_*` code on failure (the VM stores the
+code for `fslasterror()` and gives the program `0xFFFFFFFF`).
+
+| Function | Notes |
+|---|---|
+| `open(path, mode)` | Returns a handle. `mode` is `ULVM_FS_READ/WRITE/APPEND/CREATE/TRUNC` bits; the VM has already rejected modes with no access bit or unknown bits. |
+| `read` / `write(handle, buf, len)` | Return the byte count. `len` is at most `ULVM_FS_MAX_TRANSFER` (2048) and `buf` is a checked pointer into VM RAM. |
+| `seek(handle, offset, whence)` | `whence` 0 set, 1 current, 2 end. Returns the new position. |
+| `size(handle)`, `close(handle)` | `close` must accept directory handles too. |
+| `remove`, `rename`, `make_dir`, `remove_dir` | Paths are NUL-terminated and shorter than `ULVM_FS_MAX_PATH` (256). |
+| `stat(path, &size)` | Returns `ULVM_FS_TYPE_FILE` or `ULVM_FS_TYPE_DIR` and the size. |
+| `open_dir(path)` / `read_dir(handle, name, cap)` | `read_dir` writes a NUL-terminated name of at most `cap` bytes and returns the entry type, or `0` after the last entry. |
+| `shutdown()` | Optional. Close everything on exit. |
+
+The VM does not confine paths; the host backend decides what they mean. The VM calls the
+backend only when the program has set flag 3 to 1 and every operation is
+synchronous, so a slow backend blocks the VM. `isflagsupported(3, 1)` is true
+when `ULVM_set_fs` was called with a ULVMFs whose `ops` is set (the host's own
+flag callback is not consulted for flag 3).
+
+[`C-interpreter/unifs.h`](../../C-interpreter/unifs.h) is the reference desktop
+backend, built on stdio and `dirent` (or the Win32 find functions). Created with
+`unifs_init(&ctx, NULL)`, it passes each path to the operating system as written:
+relative paths, `.`, `..`, absolute paths and Windows drive letters all work, and
+an empty path means the current directory. Created with a folder name, it instead
+confines the program to that folder (created on first use): paths use `/`, a
+leading `/` means the folder, and `..`, `.`, `:`, `\`, control characters and
+Windows device names are rejected. Either way it offers 8 handles shared by files
+and directories and rejects paths of `ULVM_FS_MAX_PATH` (256) bytes or more. On
+Unix it needs POSIX declarations (`_POSIX_C_SOURCE 200112L` before the first
+system header, as `main.c` and `headless.c` define). The SDL host uses the real
+filesystem; the headless host does too, with `-fsdir DIR` to confine it and
+`-cwd DIR` to pick the starting directory. Embedded hosts supply their own table
+(for example LittleFS or an SD card library) and are responsible for their own
+path rules.
 
 ## Memory and embedded targets
 
@@ -230,7 +332,8 @@ the source expression has a 64-bit type.
 
 - [`C-interpreter/main.c`](../../C-interpreter/main.c) is the SDL2 desktop host.
 - [`tools/headless.c`](../../tools/headless.c) runs without SDL and supports
-  deterministic tests and WAV audio output.
+  deterministic tests, WAV audio output (which also makes the mixer run so
+  PCM streams drain) and `-fsdir DIR` / `-cwd DIR` for the filesystem.
 - [`tools/regress.py`](../../tools/regress.py) compiles the examples as a
   regression suite.
 

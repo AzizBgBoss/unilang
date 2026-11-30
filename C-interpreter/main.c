@@ -17,6 +17,7 @@
 #include "unilang.h"
 #include "uniaudio.h"
 #include "net_sockets.h"
+#include "unifs.h"
 #include "host_options.h"
 
 #define DEFAULT_SCALE 10
@@ -51,6 +52,8 @@ static uint8_t previous_keyboard_state = 0;
 static SDL_AudioDeviceID audio_device = 0;
 static Uniaudio audio_engine;
 static char *save_file_path;
+static ULVMFs vm_fs;
+static UnifsContext fs_context;
 
 static void my_outputchar(char c)
 {
@@ -369,6 +372,46 @@ static uint32_t my_pcm_play(const uint8_t *data, uint32_t len, uint32_t rate, ui
     uint32_t voice = uniaudio_pcm_play(&audio_engine, data, len, rate, volume, flags);
     SDL_UnlockAudioDevice(audio_device);
     return voice;
+}
+
+static uint32_t my_pcm_stream(uint32_t rate, uint8_t volume, uint8_t flags)
+{
+    if (!audio_device)
+        return UINT32_MAX;
+    SDL_LockAudioDevice(audio_device);
+    uint32_t voice = uniaudio_pcm_stream(&audio_engine, rate, volume, flags);
+    SDL_UnlockAudioDevice(audio_device);
+    return voice;
+}
+
+static uint32_t my_pcm_write(uint32_t voice, const uint8_t *data, uint32_t len)
+{
+    if (!audio_device)
+        return UINT32_MAX;
+    SDL_LockAudioDevice(audio_device);
+    uint32_t accepted = uniaudio_pcm_write(&audio_engine, voice, data, len);
+    SDL_UnlockAudioDevice(audio_device);
+    return accepted;
+}
+
+static uint32_t my_pcm_alloc(uint32_t bytes)
+{
+    if (!audio_device)
+        return 0;
+    SDL_LockAudioDevice(audio_device);
+    uint32_t ok = uniaudio_pcm_alloc(&audio_engine, bytes);
+    SDL_UnlockAudioDevice(audio_device);
+    return ok;
+}
+
+static uint32_t my_pcm_unalloc(void)
+{
+    if (!audio_device)
+        return 0;
+    SDL_LockAudioDevice(audio_device);
+    uint32_t ok = uniaudio_pcm_unalloc(&audio_engine);
+    SDL_UnlockAudioDevice(audio_device);
+    return ok;
 }
 
 static int my_audio_load(uint8_t kind, uint8_t index, const uint8_t *data, uint32_t len)
@@ -728,6 +771,15 @@ int main(int argc, char **argv)
     ULVM_set_storage(&vm, my_save, my_load);
     ULVM_set_audio(&vm, my_beep, my_audio_command, my_audio_load);
     ULVM_set_pcm(&vm, my_pcm_play);
+    ULVM_set_pcm_stream(&vm, my_pcm_stream, my_pcm_write);
+    ULVM_set_pcm_buffer(&vm, my_pcm_alloc, my_pcm_unalloc);
+    {
+        // Filesystem (flag 3): the real filesystem. Paths go to the OS as written, relative ones
+        // from the current directory. Pass a folder to unifs_init instead of NULL to confine it.
+        unifs_init(&fs_context, NULL);
+        ULVM_fs_set_ops(&vm_fs, &UNIFS_OPS, &fs_context);
+        ULVM_set_fs(&vm, &vm_fs);
+    }
 
     // Run in batches and handle window events between them: far cheaper than
     // polling SDL after every single instruction.
@@ -764,6 +816,8 @@ int main(int argc, char **argv)
 
     my_disablegraphics();
     if (vm.net) ULVM_net_shutdown(vm.net);
+    my_pcm_unalloc();
+    ULVM_fs_shutdown(&vm_fs);
     if (audio_device)
         SDL_CloseAudioDevice(audio_device);
     SDL_Quit();

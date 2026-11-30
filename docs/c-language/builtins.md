@@ -28,7 +28,11 @@ integer values unless stated otherwise. Handles are signed `int`-like values;
 `-1` indicates failure. `netopen(kind, local_port, remote_port, host_addr,
 flags)` takes a VM RAM address for a NUL-terminated host string (use a
 `char *` pointing into a RAM array). Kinds are `NET_TCP=1`, `NET_UDP=2`, and
-`NET_HTTP=3`; zero local port requests a host-selected port.
+`NET_HTTP=3`; zero local port requests a host-selected port. For `NET_HTTP`
+the host string may be a URL such as `https://example.com/file.pcm` or
+`http://192.168.1.67:8000/file.pcm`; the URL sets the port (default 80, or 443
+for https), the default request path and TLS, and `remote_port` is then
+optional.
 
 `netstatus(handle)`, `netsend(handle, buffer_addr, length)`,
 `netrecv(handle, buffer_addr, capacity)`, `netaccept(listener)`,
@@ -51,13 +55,15 @@ The capability flag is 15: `isflagsupported(15, 1)` reports whether the host
 installed networking with `ULVM_set_net`; `isflagsupported(15, 0)` is always
 true. Limits are 8 handles and 2048 bytes per buffer/transfer. Option IDs are
 timeout-ms=1, TCP_NODELAY=2, frame-size=3, HTTP headers=4, and UDP
-broadcast=5. `NET_OPEN_LISTEN=1` opens a TCP listener and
-`NET_OPEN_BROADCAST=2` enables UDP broadcast at open.
+broadcast=5. `NET_OPEN_LISTEN=1` opens a TCP listener, `NET_OPEN_BROADCAST=2`
+enables UDP broadcast at open, and `NET_OPEN_TLS=4` requests TLS for an
+`NET_HTTP` handle (an `https://` URL sets it for you).
 
 `nethttp(handle, method, path_addr, headers_addr, body_addr, body_length)`
 starts an HTTP request on an HTTP handle. `NET_HTTP_GET=1` and
 `NET_HTTP_POST=2` select the method. Path and headers are NUL-terminated RAM
-strings; the body is a RAM byte range (pass `NULL, 0` for no body).
+strings; the path may be an empty string to use the path from the URL given to
+`netopen`. The body is a RAM byte range (pass `NULL, 0` for no body).
 `nethttpstatus(handle)` returns zero while pending and then the HTTP status
 code. Read response bytes using `netavail` and `netrecv`.
 
@@ -71,12 +77,15 @@ port_addr, game_id_addr)` writes a session's name, numeric address, big-endian
 port, and game ID to RAM; it returns 1 on success.
 
 The SDL desktop host supports TCP, UDP, HTTP and TCP framing over numeric
-IPv4/IPv6 addresses; DNS names and URL strings are rejected. Its HTTP
-implementation uses plain HTTP over TCP; HTTPS/TLS is unsupported. HTTP status
-is the parsed three-digit code, zero while pending, and zero if no status line
-was received. Response headers are buffered separately; response bodies are
-buffered up to 2048 bytes. Requests use HTTP/1.0 to avoid chunk-framed bodies.
-The in-memory backend supports UDP only. Desktop timeout options
+IPv4/IPv6 addresses and DNS names, and `http://` and `https://` URLs. HTTPS
+needs the desktop build with OpenSSL (`-DULVM_NET_TLS_OPENSSL`); without it
+`netopen` fails with `NET_ERR_UNSUPPORTED`. HTTP status is the parsed
+three-digit code, zero while pending, and zero if no status line was received.
+Response headers are parsed for the status and discarded; response bytes are
+read with `netavail`/`netrecv`, and the whole body can stream through
+without a size limit. Redirects are not followed. Requests use HTTP/1.0 to
+avoid chunk-framed bodies. The ESP32 host supports DNS names and plain HTTP but
+not TLS. The in-memory backend supports UDP only. Desktop timeout options
 are checked during polling. See [host networking](../vm/host-integration.md#optional-networking)
 for details and the [network examples](../../examples/network/README.md).
 
@@ -139,9 +148,82 @@ Backspace and Enter keys.
 | 0 | Audio disabled |
 | 1 | `beep` tone only |
 | 2 | Four-channel SFX/music engine and `beep` |
+| 3 | Everything in mode 2, plus PCM voices (`pcmplay`, and streaming with `pcmalloc`, `pcmstream`) |
 
 Audio playback is asynchronous and host-owned. A host without audio callbacks
 does not play sound.
+
+### Flag 3: filesystem
+
+Set `flag(FLAG_FILESYSTEM, 1)` to use files and directories.
+`isflagsupported(FLAG_FILESYSTEM, 1)` reports whether the host installed a
+filesystem with `ULVM_set_fs`. Without the flag set, or without host support,
+every call fails with `FS_ERR_UNSUPPORTED`.
+
+All the calls below return `0xFFFFFFFF` (C `-1`) on failure and record the reason
+for `fslasterror()`. Paths are NUL-terminated strings shorter than
+`FS_MAX_PATH` (256) and, like every buffer argument, must be in VM RAM: write
+`char name[16] = "save.txt";` rather than passing a string literal. On the
+desktop hosts a path goes to the operating system as written: relative paths
+start from the directory the host was launched in, `.` and `..` work, absolute
+paths work (`/home/me/a.txt`, `C:/data/a.txt`), and an empty path means the
+current directory. Other hosts decide for themselves what a path means.
+
+| Call | Result |
+|---|---|
+| `fsopen(path, mode)` | A handle `0..7`. `mode` combines `FS_READ`, `FS_WRITE`, `FS_APPEND`, `FS_CREATE` and `FS_TRUNC`. |
+| `fsread(handle, buffer, length)` | Bytes read into RAM, `0` at the end of the file. |
+| `fswrite(handle, buffer, length)` | Bytes written from RAM. |
+| `fsseek(handle, offset, whence)` | The new position. `whence` is `FS_SEEK_SET`, `FS_SEEK_CUR` or `FS_SEEK_END`; the offset may be negative. |
+| `fssize(handle)` | Size of the open file in bytes. |
+| `fsclose(handle)` | `0`. Closes a file or a directory handle. |
+| `fsdelete(path)` | `0`. Deletes a file (not a directory). |
+| `fsrename(from, to)` | `0`. Renames or moves a file or directory; fails with `FS_ERR_EXISTS` if the target exists. |
+| `fsmkdir(path)` / `fsrmdir(path)` | `0`. Create a directory, or remove an empty one. |
+| `fsstat(path, out)` | `FS_TYPE_FILE` (1) or `FS_TYPE_DIR` (2), and writes the size as 4 big-endian bytes to `out`. |
+| `fsopendir(path)` | A handle for listing a directory (`"."` or `""` is the current directory). |
+| `fsreaddir(handle, buffer, capacity)` | `FS_TYPE_FILE` or `FS_TYPE_DIR` and a NUL-terminated name in `buffer`, or `0` after the last entry. The order is host-defined. |
+| `fslasterror()` | `FS_ERR_NONE` 0, `INVALID_HANDLE` 1, `BAD_ARGUMENT` 2, `NOT_FOUND` 3, `EXISTS` 4, `LIMIT` 5, `IO` 6, `UNSUPPORTED` 7, `NOT_EMPTY` 8, `WRONG_TYPE` 9. |
+
+Modes: `FS_READ` (1) allows reading. `FS_WRITE` (2) allows writing at the current
+position and keeps the existing contents, which is how a file is edited in place
+(seek, then overwrite). `FS_APPEND` (4) sends every write to the end of the file
+and implies write access. `FS_CREATE` (8) creates the file when it does not
+exist. `FS_TRUNC` (16) empties the file when opening it for writing. At least one
+of read, write or append is required. Reading from a handle opened without
+`FS_READ`, or writing to one opened without write access, fails with
+`FS_ERR_BAD_ARGUMENT`. There is no way to insert bytes in the middle of a file;
+rewrite the tail instead.
+
+`fsread` and `fswrite` transfer at most `FS_MAX_TRANSFER` (2048) bytes per call
+and may transfer fewer than requested, so loop until the count you need is done.
+At most 8 files and directories can be open at once (file and directory handles
+share the same eight slots), and sizes and positions are limited to 2 GB.
+
+```c
+char name[16] = "score.bin";
+uint8_t data[4];
+
+flag(FLAG_FILESYSTEM, 1);
+uint32_t h = fsopen(name, FS_READ | FS_WRITE | FS_CREATE);
+if (h != 0xFFFFFFFF) {
+    if (fsread(h, data, 4) != 4) {       // new file: start from zero
+        data[0] = data[1] = data[2] = data[3] = 0;
+    }
+    data[3]++;
+    fsseek(h, 0, FS_SEEK_SET);
+    fswrite(h, data, 4);
+    fsclose(h);
+}
+```
+
+The SDL and headless hosts give programs the real filesystem, so a program can
+read, overwrite and delete anything the user running it can. The headless host
+can instead confine a program to one folder with `-fsdir DIR` (paths then may
+not use `..`, `.`, `:` or `\`, a leading `/` means that folder, and the folder is
+created on first use) and can set the starting directory with `-cwd DIR`. See the
+[host filesystem reference](../vm/host-integration.md#optional-filesystem) and
+[`examples/fs/fs.c`](../../examples/fs/fs.c).
 
 ## Graphics and display
 
@@ -410,6 +492,57 @@ if (voice != 255 && pcmstatus(voice) == 1)
     pcmvolume(voice, 128);
 ```
 
+### PCM streaming
+
+`pcmplay` only plays clips stored in ROM. To play samples a program generates or
+decodes at run time, reserve a stream buffer with `pcmalloc`, open a streamed
+voice and keep feeding it bytes from RAM. The VM starts with no buffer.
+
+- `pcmalloc(bytes)` — reserve the stream buffer on the host's heap. Returns `1`
+  when done, or `0` if `bytes` is `0`, a buffer already exists, audio mode 3 is not
+  set, or the host is out of memory.
+- `pcmunalloc()` — free the buffer and stop the streamed voice. Returns `1` if a
+  buffer was allocated, otherwise `0`.
+- `pcmstream(rate, volume, flags)` — open a streamed voice and return its voice
+  number, or `255` if there is no buffer or no voice is available. `rate` is in Hz
+  (same range as `pcmplay`), `volume` is `0..255`, and `flags` is reserved (pass `0`).
+  Only one streamed voice plays at a time: opening another one stops the first.
+- `pcmwrite(voice, buffer, length)` — copy up to `length` unsigned 8-bit samples
+  (128 is silence) from a RAM array into the stream buffer. It returns how many
+  bytes were accepted, which is `0` when the buffer is full, or `0xFFFFFFFF` if
+  `voice` is not a playing streamed voice. `buffer` must be in RAM.
+- `pcmfree(voice)` — how many bytes the stream buffer can still accept. Returns
+  `0` when there is no buffer or `voice` is not a streamed voice.
+- `pcmstop(voice)`, `pcmvolume(voice, v)`, `pcmstatus(voice)` work on streamed
+  voices like on clip voices.
+
+The buffer is a ring whose size is the `bytes` you passed to `pcmalloc`; a 2048
+byte buffer holds about 93 ms at 22050 Hz. When it runs dry the voice plays
+silence and stays open until `pcmstop`, `pcmunalloc` or `audiostop()`, so a
+program that falls behind hears a gap instead of losing the voice. A streamed
+voice never finishes by itself, so `pcmplay` can only replace it when every other
+voice is busy. The buffer is compile-time optional: define
+`UNIAUDIO_PCM_STREAM_DISABLE` as `1` to remove streaming, and then `pcmalloc` and
+the other stream calls always fail.
+
+```c
+uint8_t chunk[256];
+
+flag(FLAG_AUDIO, AUDIO_PCM);
+if (!pcmalloc(2048)) { printf("no memory\n"); return 1; }
+uint8_t voice = pcmstream(8000, 200, 0);
+while (running) {
+    while (pcmfree(voice) >= 256) {
+        make_samples(chunk, 256);     // your own generator or decoder
+        pcmwrite(voice, chunk, 256);
+    }
+    refreshscreen();
+}
+pcmunalloc();
+```
+
+See [`examples/audio/pcm_stream.c`](../../examples/audio/pcm_stream.c).
+
 The binary format is PICO-8-compatible for SFX and music records. Each SFX
 record contains filter, speed, loop start/end, and 32 little-endian 16-bit
 notes. The VM passes records to the host; it does not retain the audio bank in
@@ -451,6 +584,12 @@ their 32-bit VM behavior; use ordinary 64-bit expressions for wider arithmetic.
 ## Examples
 
 - [Audio playback and data loading](../../examples/audio/audio.c)
+- [PCM streaming](../../examples/audio/pcm_stream.c)
+- [Streaming a PCM file over HTTP](../../examples/audio/pcm_http.c)
+- [Filesystem walkthrough](../../examples/fs/fs.c)
+- [Self-checking filesystem test](../../examples/test/fs_ops.c)
+- [Self-checking path test (`.` and `..`)](../../examples/test/fs_paths.c)
+- [Self-checking PCM streaming test](../../examples/test/pcm_stream.c)
 - [Persistent save counter](../../examples/save_counter/save_counter.c)
 - [Off-screen drawing and clipping](../../examples/offscreen/offscreen.c)
 - [Math helper regression](../../examples/test/math_integer.c)

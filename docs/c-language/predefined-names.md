@@ -6,7 +6,7 @@
 Programs can use these names without declaring or defining them. They come in
 two kinds:
 
-- **Compiler constants** (`KEY_*`, `BLIT_*`, `FLAG_*`, `AUDIO_*`, `GFX_*`, `COLOR_*`, and
+- **Compiler constants** (`KEY_*`, `BLIT_*`, `FLAG_*`, `AUDIO_*`, `GFX_*`, `COLOR_*`, `FS_*`, and
   the `NET_*` names from [builtins](builtins.md)) are resolved by the compiler.
   They work anywhere a compile-time constant is accepted, including the
   arguments of `flag()` and `isflagsupported()`. They are not preprocessor
@@ -81,6 +81,7 @@ Pass these as the first argument of `flag()` and `isflagsupported()`.
 | `FLAG_GRAPHICS` | 0 | Graphics mode |
 | `FLAG_KEYBOARD` | 1 | NES-style keyboard |
 | `FLAG_AUDIO` | 2 | Audio engine |
+| `FLAG_FILESYSTEM` | 3 | Filesystem (`fsopen` and friends) |
 | `FLAG_NETWORK` | 15 | Networking capability (query only) |
 
 ## Audio modes
@@ -90,10 +91,35 @@ Pass these as the first argument of `flag()` and `isflagsupported()`.
 | `AUDIO_OFF` | 0 | Audio disabled |
 | `AUDIO_BEEP` | 1 | `beep` tone only |
 | `AUDIO_ENGINE` | 2 | Four-channel SFX/music engine and `beep` |
-| `AUDIO_PCM` | 3 | Everything in `AUDIO_ENGINE`, plus ROM PCM voices (`pcmplay`) |
+| `AUDIO_PCM` | 3 | Everything in `AUDIO_ENGINE`, plus PCM voices (`pcmplay`, and streaming with `pcmalloc`, `pcmstream`) |
 
 `pcmplay` takes `PCM_LOOP` (1) in its `flags` argument to repeat the clip until
 it is stopped.
+
+## Filesystem constants
+
+For the [filesystem builtins](builtins.md#flag-3-filesystem). Enable the
+filesystem with `flag(FLAG_FILESYSTEM, 1)`.
+
+| Name | Value | Used for |
+|---|---:|---|
+| `FS_READ` | 1 | `fsopen` mode: allow reading |
+| `FS_WRITE` | 2 | `fsopen` mode: allow writing in place |
+| `FS_APPEND` | 4 | `fsopen` mode: every write goes to the end |
+| `FS_CREATE` | 8 | `fsopen` mode: create the file if missing |
+| `FS_TRUNC` | 16 | `fsopen` mode: empty the file on open |
+| `FS_SEEK_SET` | 0 | `fsseek` origin: start of the file |
+| `FS_SEEK_CUR` | 1 | `fsseek` origin: current position |
+| `FS_SEEK_END` | 2 | `fsseek` origin: end of the file |
+| `FS_TYPE_FILE` | 1 | `fsstat` / `fsreaddir` result: a file |
+| `FS_TYPE_DIR` | 2 | `fsstat` / `fsreaddir` result: a directory |
+| `FS_MAX_PATH` | 256 | Paths are shorter than this |
+| `FS_MAX_TRANSFER` | 2048 | Most bytes `fsread` / `fswrite` move per call |
+
+`fslasterror()` returns one of `FS_ERR_NONE` (0), `FS_ERR_INVALID_HANDLE` (1),
+`FS_ERR_BAD_ARGUMENT` (2), `FS_ERR_NOT_FOUND` (3), `FS_ERR_EXISTS` (4),
+`FS_ERR_LIMIT` (5), `FS_ERR_IO` (6), `FS_ERR_UNSUPPORTED` (7),
+`FS_ERR_NOT_EMPTY` (8) or `FS_ERR_WRONG_TYPE` (9).
 
 ## Graphics modes
 

@@ -139,6 +139,24 @@ OPS = {
     "net_discovery_count": (0x9E, [1]),
     "net_discovery_get": (0x9F, [1, 1, 1, 1, 1, 1]),
     "net_localport": (0xA0, [1, 1]),
+    "pcm_stream":      (0x82, [1, 1, 1, 1]),           # regrate, regvolume, regflags, regresult
+    "pcm_write":       (0x83, [1, 1, 1, 1]),           # regvoice, regaddr (RAM), reglen, regresult
+    "pcm_alloc":       (0x84, [1, 1]),                 # regbytes, regresult
+    "pcm_unalloc":     (0x85, [1]),                    # regresult
+    "fs_open":         (0xA1, [1, 1, 1]),              # regpath, regmode, regresult
+    "fs_read":         (0xA2, [1, 1, 1, 1]),           # reghandle, regaddr, reglen, regresult
+    "fs_write":        (0xA3, [1, 1, 1, 1]),           # reghandle, regaddr, reglen, regresult
+    "fs_seek":         (0xA4, [1, 1, 1, 1]),           # reghandle, regoffset, regwhence, regresult
+    "fs_size":         (0xA5, [1, 1]),                 # reghandle, regresult
+    "fs_close":        (0xA6, [1, 1]),                 # reghandle, regresult
+    "fs_delete":       (0xA7, [1, 1]),                 # regpath, regresult
+    "fs_rename":       (0xA8, [1, 1, 1]),              # regfrom, regto, regresult
+    "fs_mkdir":        (0xA9, [1, 1]),                 # regpath, regresult
+    "fs_rmdir":        (0xAA, [1, 1]),                 # regpath, regresult
+    "fs_stat":         (0xAB, [1, 1, 1]),              # regpath, regoutaddr, regresult
+    "fs_opendir":      (0xAC, [1, 1]),                 # regpath, regresult
+    "fs_readdir":      (0xAD, [1, 1, 1, 1]),           # reghandle, regnameaddr, regcap, regresult
+    "fs_lasterror":    (0xAE, [1]),                    # regresult
     "memcpy":          (0x2D, [1, 1, 1, 1]),           # regdst, regsrc, reglen, source (0=RAM,1=ROM)
     "memset":          (0x2E, [1, 1, 1]),              # regdst, regvalue, reglen
     "fillscreen":      (0x2F, [1]),                    # regcolor
@@ -374,6 +392,25 @@ class Compiler:
         "netdiscoverycount": ("net_discovery_count", 0, ()),
         "netdiscoveryget": ("net_discovery_get", 5, (0, 1, 2, 3, 4)),
         "netlocalport": ("net_localport", 1, (0,)),
+        # PCM streaming (audio mode 3) and the filesystem (flag 3) use the same register-operand lowering.
+        "pcmstream": ("pcm_stream", 3, (0, 1, 2)),
+        "pcmwrite": ("pcm_write", 3, (0, 1, 2)),
+        "pcmalloc": ("pcm_alloc", 1, (0,)),
+        "pcmunalloc": ("pcm_unalloc", 0, ()),
+        "fsopen": ("fs_open", 2, (0, 1)),
+        "fsread": ("fs_read", 3, (0, 1, 2)),
+        "fswrite": ("fs_write", 3, (0, 1, 2)),
+        "fsseek": ("fs_seek", 3, (0, 1, 2)),
+        "fssize": ("fs_size", 1, (0,)),
+        "fsclose": ("fs_close", 1, (0,)),
+        "fsdelete": ("fs_delete", 1, (0,)),
+        "fsrename": ("fs_rename", 2, (0, 1)),
+        "fsmkdir": ("fs_mkdir", 1, (0,)),
+        "fsrmdir": ("fs_rmdir", 1, (0,)),
+        "fsstat": ("fs_stat", 2, (0, 1)),
+        "fsopendir": ("fs_opendir", 1, (0,)),
+        "fsreaddir": ("fs_readdir", 3, (0, 1, 2)),
+        "fslasterror": ("fs_lasterror", 0, ()),
     }
 
     def __init__(self, optimize=True):
@@ -421,7 +458,7 @@ class Compiler:
             "NET_TCP": 1, "NET_UDP": 2, "NET_HTTP": 3,
             "NET_CLOSED": 0, "NET_LISTENING": 1, "NET_CONNECTING": 2,
             "NET_CONNECTED": 3, "NET_READY": 4,
-            "NET_OPEN_LISTEN": 1, "NET_OPEN_BROADCAST": 2,
+            "NET_OPEN_LISTEN": 1, "NET_OPEN_BROADCAST": 2, "NET_OPEN_TLS": 4,
             "NET_HTTP_GET": 1, "NET_HTTP_POST": 2,
             "NET_DISCOVERY_LISTEN": 1, "NET_DISCOVERY_ANNOUNCE": 2,
             "NET_DISCOVERY_PORT": 45678,
@@ -438,7 +475,13 @@ class Compiler:
             "BLIT_FLIP_X": 1, "BLIT_FLIP_Y": 2, "BLIT_4BPP": 4, "BLIT_PALETTE": 8,
             "BLIT_TRANSPARENT": 16, "BLIT_RAM": 32, "BLIT_1BPP": 64, "BLIT_2BPP": 128,
             "TILEMAP_MAP_RAM": 256,
-            "FLAG_GRAPHICS": 0, "FLAG_KEYBOARD": 1, "FLAG_AUDIO": 2, "FLAG_NETWORK": 15,
+            "FLAG_GRAPHICS": 0, "FLAG_KEYBOARD": 1, "FLAG_AUDIO": 2, "FLAG_FILESYSTEM": 3, "FLAG_NETWORK": 15,
+            "FS_READ": 1, "FS_WRITE": 2, "FS_APPEND": 4, "FS_CREATE": 8, "FS_TRUNC": 16,
+            "FS_SEEK_SET": 0, "FS_SEEK_CUR": 1, "FS_SEEK_END": 2,
+            "FS_TYPE_FILE": 1, "FS_TYPE_DIR": 2, "FS_MAX_PATH": 256, "FS_MAX_TRANSFER": 2048,
+            "FS_ERR_NONE": 0, "FS_ERR_INVALID_HANDLE": 1, "FS_ERR_BAD_ARGUMENT": 2,
+            "FS_ERR_NOT_FOUND": 3, "FS_ERR_EXISTS": 4, "FS_ERR_LIMIT": 5, "FS_ERR_IO": 6,
+            "FS_ERR_UNSUPPORTED": 7, "FS_ERR_NOT_EMPTY": 8, "FS_ERR_WRONG_TYPE": 9,
             "AUDIO_OFF": 0, "AUDIO_BEEP": 1, "AUDIO_ENGINE": 2, "AUDIO_PCM": 3, "PCM_LOOP": 1,
             "GFX_OFF": 0,
             "GFX_MONO_64X64": 1, "GFX_GRAY_64X64": 2, "GFX_PAL2_64X64": 3,
@@ -2543,6 +2586,8 @@ class Compiler:
                 return self.gen_audio_command(node, 7)
             if name == "pcmstatus":
                 return self.gen_audio_command(node, 10)
+            if name == "pcmfree":
+                return self.gen_audio_command(node, 11)
             if name == "pcmplay":
                 return self.gen_pcmplay(node)
             if name == "audioload":
@@ -2949,6 +2994,9 @@ class Compiler:
             "netlocalip": (0,), "netpeer": (1, 2),
             "nethttp": (2, 3, 4),
             "netdiscovery": (3,), "netdiscoveryget": (1, 2, 3, 4),
+            "pcmwrite": (1,), "fsopen": (0,), "fsread": (1,), "fswrite": (1,),
+            "fsdelete": (0,), "fsrename": (0, 1), "fsmkdir": (0,), "fsrmdir": (0,),
+            "fsstat": (0, 1), "fsopendir": (0,), "fsreaddir": (1,),
         }.get(name, ())
         for i, arg in enumerate(args):
             if self.expr_float_size(arg):
@@ -2985,7 +3033,7 @@ class Compiler:
             self.emit_load(value, self.addr_size(value), reg)
         result_reg = 5
         operands = list(arg_regs) + [result_reg]
-        if name == "netlasterror":
+        if name in ("netlasterror", "fslasterror"):
             operands = [result_reg]
         self.emit(opcode, *operands)
         dest = self.alloc_temp(INT_SIZE)
@@ -3135,10 +3183,11 @@ class Compiler:
 
     def gen_audio_command(self, call, command):
         args = call.args.exprs if call.args else []
-        required = 1 if command in (2, 6, 7, 8, 10) else 2 if command in (1, 9) else 0
+        required = 1 if command in (2, 6, 7, 8, 10, 11) else 2 if command in (1, 9) else 0
         if len(args) != required and not (command == 2 and 1 <= len(args) <= 3):
             labels = {1: "sfx(id, channel)", 2: "music(pattern[, fade_ms[, channel_mask]])", 6: "audiovolume(volume)", 7: "audiostatus(channel)",
-                      8: "pcmstop(voice)", 9: "pcmvolume(voice, volume)", 10: "pcmstatus(voice)"}
+                      8: "pcmstop(voice)", 9: "pcmvolume(voice, volume)", 10: "pcmstatus(voice)",
+                      11: "pcmfree(voice)"}
             label = labels.get(command, "audio command")
             raise NotImplementedError(f"{label} takes exactly {required} argument(s)")
         regs = [RA, RB]
@@ -3158,7 +3207,7 @@ class Compiler:
             if len(args) < 2:
                 self.emit_set_const(RB, 0)
         self.emit("audio_command", command, RA, RB, RC)
-        if command not in (7, 10):
+        if command not in (7, 10, 11):
             return None
         result = self.alloc_temp(INT_SIZE)
         self.emit_store(RC, result, INT_SIZE)

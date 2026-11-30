@@ -127,6 +127,35 @@ reserved and returns `UNSUPPORTED`. UDP local bind port is given as
 `local_port`; zero asks the OS to select an ephemeral port. `net_peer` reports
 the remote endpoint.
 
+## Optional filesystem (`A1`–`AE`)
+
+These need flag 3 set to 1 and a host filesystem installed with `ULVM_set_fs`;
+otherwise every result is `0xFFFFFFFF` and `fs_lasterror` reports 7
+(`UNSUPPORTED`). Failures also give `0xFFFFFFFF` and set the error code. Path
+operands are RAM addresses of NUL-terminated strings shorter than 256 bytes.
+See [builtins](../c-language/builtins.md#flag-3-filesystem) for the language
+view and [host integration](../vm/host-integration.md#optional-filesystem) for
+the host side.
+
+| Opcode | Mnemonic | Operands | Behavior |
+|---|---|---|---|
+| `A1` | `fs_open` | `path, mode, dst` | Open a file; `mode` bits are read 1, write 2, append 4, create 8, truncate 16. Result is a handle (0 to 7). |
+| `A2` | `fs_read` | `handle, addr, len, dst` | Read up to `len` bytes (at most 2048) into RAM. Result is the byte count. |
+| `A3` | `fs_write` | `handle, addr, len, dst` | Write up to `len` bytes (at most 2048) from RAM. Result is the byte count. |
+| `A4` | `fs_seek` | `handle, offset, whence, dst` | Move the position; `offset` is a signed 32-bit value and `whence` 0 set, 1 current, 2 end. Result is the new position. |
+| `A5` | `fs_size` | `handle, dst` | Size of an open file in bytes. |
+| `A6` | `fs_close` | `handle, dst` | Close a file or directory handle. Result 0. |
+| `A7` | `fs_delete` | `path, dst` | Delete a file. Result 0. |
+| `A8` | `fs_rename` | `from, to, dst` | Rename or move a file or directory; fails if the target exists. Result 0. |
+| `A9` | `fs_mkdir` | `path, dst` | Create a directory. Result 0. |
+| `AA` | `fs_rmdir` | `path, dst` | Remove an empty directory. Result 0. |
+| `AB` | `fs_stat` | `path, out_addr, dst` | Result 1 (file) or 2 (directory). Writes the size as 4 big-endian bytes at `out_addr`. |
+| `AC` | `fs_opendir` | `path, dst` | Open a directory for listing. Result is a handle; files and directories share 8 handle slots. |
+| `AD` | `fs_readdir` | `handle, name_addr, capacity, dst` | Write the next entry name (NUL-terminated, at most `capacity` bytes) to RAM. Result is 1 (file), 2 (directory) or 0 at the end. |
+| `AE` | `fs_lasterror` | `dst` | Last filesystem error: 0 none, 1 invalid handle, 2 bad argument, 3 not found, 4 exists, 5 limit, 6 I/O, 7 unsupported, 8 not empty, 9 wrong type. |
+
+Every operand is a register index, as with the networking instructions.
+
 ## Graphics, storage, and audio
 
 | Opcode | Mnemonic | Operands | Behavior |
@@ -139,6 +168,10 @@ the remote endpoint.
 | `29` | `load` | `addr:reg, length:reg, result:reg` | Host-load a validated RAM block; result is 1 on success. |
 | `2A` | `beep` | `frequency:reg, duration_ms:reg` | Start host tone. |
 | `81` | `pcm_play` | `addr:reg, len:reg, rate:reg, volume:reg, flags:reg, result:reg` | Play a u8 PCM clip from ROM (audio mode 3); flag bit 0 loops it. Result is the voice number or 255. |
+| `82` | `pcm_stream` | `rate:reg, volume:reg, flags:reg, result:reg` | Open a streamed PCM voice (audio mode 3). Result is the voice number or 255. `flags` is reserved. |
+| `83` | `pcm_write` | `voice:reg, addr:reg, len:reg, result:reg` | Queue `len` u8 samples from RAM on a streamed voice. Result is the number of bytes accepted (0 when its buffer is full) or `0xFFFFFFFF` on failure. |
+| `84` | `pcm_alloc` | `bytes:reg, result:reg` | Reserve the stream buffer (audio mode 3). Result is 1 when done, or 0 if `bytes` is 0, a buffer exists, or memory is short. |
+| `85` | `pcm_unalloc` | `result:reg` | Free the stream buffer and stop its voice. Result is 1 if a buffer was allocated, otherwise 0. |
 | `2B` | `audio_command` | `command:u8, a:reg, b:reg, result:reg` | Send audio command to host and store result. |
 | `2C` | `audio_load` | `kind:reg, index:reg, addr:reg, length:reg, source:u8, result:reg` | Copy sound records from RAM (`0`) or ROM (`1`) into host. |
 | `2D` | `memcpy` | `dst:reg, src:reg, length:reg, source:u8` | Copy RAM (`0`) or ROM (`1`) bytes to validated RAM destination. RAM overlap uses memmove semantics. |
@@ -178,13 +211,17 @@ Division by zero leaves `dst` unchanged. `INT64_MIN / -1` produces
 `INT64_MIN`; its remainder is zero.
 
 `audio_command` command IDs are 1 `sfx`, 2 `music`, 3 `stop`, 4 `pause`,
-5 `resume`, 6 `volume`, and 7 `status`. Commands 8 `pcmstop`, 9 `pcmvolume`
-and 10 `pcmstatus` only reach the host when audio mode (flag 2) is 3; in other
+5 `resume`, 6 `volume`, and 7 `status`. Commands 8 `pcmstop`, 9 `pcmvolume`,
+10 `pcmstatus` and 11 `pcmfree` (bytes the stream buffer can still accept, 0 without a buffer)
+only reach the host when audio mode (flag 2) is 3; in other
 modes the result is `0xFFFFFFFF`. `pcm_play` (opcode `81`) starts a PCM clip:
 it reads ROM address, length, rate, volume and flags from five registers and
 writes the voice number, or 255 on failure, to the sixth. It fails unless the
 audio mode is 3, the host registered a PCM callback and has a flat ROM, and
-the clip lies inside the ROM. Audio callback details and SFX/music
+the clip lies inside the ROM. `pcm_stream` (`82`) and `pcm_write` (`83`) need
+only audio mode 3 and the stream callbacks from `ULVM_set_pcm_stream`; they do
+not use the ROM, and `pcm_write` checks that the source range lies in RAM.
+Audio callback details and SFX/music
 record sizes are in [host integration](../vm/host-integration.md) and
 [builtins](../c-language/builtins.md).
 
@@ -222,7 +259,7 @@ record sizes are in [host integration](../vm/host-integration.md) and
 For `cmpregv`, `jcmp`, and `jcmpv`, condition selectors 0..5 are unsigned
 `==`, `!=`, `<`, `>`, `<=`, `>=`; selectors 6..9 are signed `<`, `>`, `<=`,
 `>=`. Gaps `0x5E..0x5F` and `0x7E..0x7F` contain the 64-bit output and store
-instructions listed above; `0x80..0x8F` and `0xA1..0xFE` are reserved/undefined.
+instructions listed above; `0x86..0x8F` and `0xAF..0xFE` are reserved/undefined.
 
 ## Callback dependence and errors
 

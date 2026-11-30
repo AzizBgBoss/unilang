@@ -1,7 +1,7 @@
 /* Nonblocking HTTP POST. Run against a local plain-HTTP endpoint at 127.0.0.1:8080. */
 uint32_t main(void)
 {
-    flag(1, 1);
+    flag(15, 1);
     char host[16] = "127.0.0.1";
     char path[32] = "/submit";
     char headers[64] = "Content-Type: text/plain\r\nX-Game: unilang\r\n";

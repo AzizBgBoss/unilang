@@ -10,6 +10,9 @@
  * text output and per-frame framebuffer hashes, however many VM
  * instructions each one executes.
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +23,10 @@
 #endif
 #include "unilang.h"
 #include "../C-interpreter/uniaudio.h"
+#include "../C-interpreter/unifs.h"
+#ifdef _WIN32
+#define chdir _chdir
+#endif
 #include "headless_net.h"
 
 static uint8_t *rom;
@@ -48,6 +55,10 @@ static UnilangVM vm;
 static ULVMNet headless_net;
 static HeadlessNetContext headless_net_context;
 static int count_instr;
+static ULVMFs headless_fs;
+static UnifsContext headless_fs_context;
+static const char *fs_dir;   /* -fsdir: confine the program to this folder (default: real filesystem) */
+static const char *cwd_dir;  /* -cwd: change the current directory before running */
 
 static uint16_t normalize_pixel_color(uint16_t c)
 {
@@ -226,6 +237,26 @@ static uint32_t headless_pcm_play(const uint8_t *data, uint32_t len, uint32_t ra
     return uniaudio_pcm_play(&audio_engine, data, len, rate, volume, flags);
 }
 
+static uint32_t headless_pcm_stream(uint32_t rate, uint8_t volume, uint8_t flags)
+{
+    return uniaudio_pcm_stream(&audio_engine, rate, volume, flags);
+}
+
+static uint32_t headless_pcm_write(uint32_t voice, const uint8_t *data, uint32_t len)
+{
+    return uniaudio_pcm_write(&audio_engine, voice, data, len);
+}
+
+static uint32_t headless_pcm_alloc(uint32_t bytes)
+{
+    return uniaudio_pcm_alloc(&audio_engine, bytes);
+}
+
+static uint32_t headless_pcm_unalloc(void)
+{
+    return uniaudio_pcm_unalloc(&audio_engine);
+}
+
 static int headless_audio_load(uint8_t kind, uint8_t index, const uint8_t *data, uint32_t len)
 {
     return uniaudio_load(&audio_engine, kind, index, data, len);
@@ -297,9 +328,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-quiet")) quiet = 1;
         else if (!strcmp(argv[i], "-count")) count_instr = 1;
         else if (!strcmp(argv[i], "-wav") && i + 1 < argc) wav_path = argv[++i];
+        else if (!strcmp(argv[i], "-fsdir") && i + 1 < argc) fs_dir = argv[++i];
+        else if (!strcmp(argv[i], "-cwd") && i + 1 < argc) cwd_dir = argv[++i];
         else path = argv[i];
     }
-    if (!path) { fprintf(stderr, "usage: %s prog.ulc [-frames N] [-instr N] [-keys SEED] [-time-start MS] [-hashes] [-quiet] [-wav out.wav]\n", argv[0]); return 2; }
+    if (!path) { fprintf(stderr, "usage: %s prog.ulc [-frames N] [-instr N] [-keys SEED] [-time-start MS] [-hashes] [-quiet] [-wav out.wav] [-fsdir DIR] [-cwd DIR]\n", argv[0]); return 2; }
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); return 2; }
     fseek(f, 0, SEEK_END); romsize = ftell(f); fseek(f, 0, SEEK_SET);
@@ -327,6 +360,16 @@ int main(int argc, char **argv)
     ULVM_set_storage(&vm, save_block, load_block);
     ULVM_set_audio(&vm, headless_beep, headless_audio_command, headless_audio_load);
     ULVM_set_pcm(&vm, headless_pcm_play);
+    ULVM_set_pcm_stream(&vm, headless_pcm_stream, headless_pcm_write);
+    ULVM_set_pcm_buffer(&vm, headless_pcm_alloc, headless_pcm_unalloc);
+    if (cwd_dir && chdir(cwd_dir) != 0)
+    {
+        fprintf(stderr, "cannot change directory to %s\n", cwd_dir);
+        return 2;
+    }
+    unifs_init(&headless_fs_context, fs_dir);   /* NULL = real filesystem, otherwise confined to fs_dir */
+    ULVM_fs_set_ops(&headless_fs, &UNIFS_OPS, &headless_fs_context);
+    ULVM_set_fs(&vm, &headless_fs);
 
     if (count_instr) vm.instruction_hits = calloc((size_t)romsize + 1, sizeof(uint32_t));
     uint64_t executed = 0;
@@ -349,6 +392,8 @@ int main(int argc, char **argv)
     printf("\nDIGEST %016llx frames=%u faulted=%d\n", (unsigned long long)hash_all, (unsigned)frames, vm.faulted);
     int result = write_wav() ? 0 : 2;
     ULVM_net_shutdown(&headless_net);
+    uniaudio_pcm_unalloc(&audio_engine);
+    ULVM_fs_shutdown(&headless_fs);
     free(wav_samples);
     free(vm.instruction_hits);
     free(rom);

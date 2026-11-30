@@ -47,6 +47,8 @@ typedef struct ULVMDesktopSocketState
     uint8_t listener;
     uint8_t eof;
     uint8_t http_header_done;
+    void *ssl;          // SSL * when the handle is https (needs ULVM_NET_TLS_OPENSSL)
+    uint8_t tls_ready;  // TLS handshake finished
     struct sockaddr_storage remote;
     socklen_t remote_len;
     uint8_t http_tx[4096];
@@ -82,11 +84,148 @@ static inline uint32_t ULVM_desktop_net_now(void)
     return ULVM_NET_NOW_MS();
 }
 
+/* Optional https:// support. Build with -DULVM_NET_TLS_OPENSSL and link -lssl -lcrypto to enable it
+   (without it, opening an https handle fails with NET_ERR_UNSUPPORTED). Certificates are verified
+   against the system store (set SSL_CERT_FILE / SSL_CERT_DIR if OpenSSL cannot find it, common on
+   Windows). -DULVM_NET_TLS_INSECURE turns verification off, for testing only. */
+#if defined(ULVM_NET_TLS_OPENSSL)
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+#define ULVM_NET_TLS_SUPPORTED 1
+static SSL_CTX *ulvm_net_tls_ctx = NULL;
+static inline SSL_CTX *ulvm_net_tls_context(void)
+{
+    if (ulvm_net_tls_ctx) return ulvm_net_tls_ctx;
+    SSL_CTX *c = SSL_CTX_new(TLS_client_method());
+    if (!c) return NULL;
+    SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+    SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+#if defined(SSL_OP_IGNORE_UNEXPECTED_EOF)
+    SSL_CTX_set_options(c, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
+#if defined(ULVM_NET_TLS_INSECURE)
+    SSL_CTX_set_verify(c, SSL_VERIFY_NONE, NULL);
+#else
+    SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
+    if (SSL_CTX_set_default_verify_paths(c) != 1) { SSL_CTX_free(c); return NULL; }
+#endif
+    ulvm_net_tls_ctx = c;
+    return c;
+}
+#else
+#define ULVM_NET_TLS_SUPPORTED 0
+#endif
+
+#if defined(MSG_NOSIGNAL)
+#define ULVM_NET_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define ULVM_NET_SEND_FLAGS 0
+#endif
+
+// Makes ulvm_net_would_block() report the result of a TLS call the same way a raw socket would.
+static inline void ulvm_net_set_io_error(int would_block)
+{
+#if defined(_WIN32)
+    WSASetLastError(would_block ? WSAEWOULDBLOCK : WSAECONNRESET);
+#else
+    errno = would_block ? EAGAIN : ECONNRESET;
+#endif
+}
+
+static inline void ulvm_net_tls_release(ULVMDesktopSocketState *s)
+{
+#if defined(ULVM_NET_TLS_OPENSSL)
+    if (s->ssl) { SSL_free((SSL *)s->ssl); s->ssl = NULL; }
+#else
+    (void)s;
+#endif
+}
+
+// send()/recv() that go through TLS when the handle has it. Same contract as the socket calls:
+// >0 bytes, 0 on recv EOF, <0 on error or would-block (check ulvm_net_would_block()).
+static inline int ulvm_net_stream_send(ULVMDesktopSocketState *s, const void *data, int len)
+{
+#if defined(ULVM_NET_TLS_OPENSSL)
+    if (s->ssl)
+    {
+        if (!s->tls_ready) { ulvm_net_set_io_error(1); return -1; }
+        int n = SSL_write((SSL *)s->ssl, data, len);
+        if (n > 0) return n;
+        int err = SSL_get_error((SSL *)s->ssl, n);
+        ulvm_net_set_io_error(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE);
+        return -1;
+    }
+#endif
+    return (int)send(s->fd, (const char *)data, len, ULVM_NET_SEND_FLAGS);
+}
+
+static inline int ulvm_net_stream_recv(ULVMDesktopSocketState *s, void *dest, int cap)
+{
+#if defined(ULVM_NET_TLS_OPENSSL)
+    if (s->ssl)
+    {
+        if (!s->tls_ready) { ulvm_net_set_io_error(1); return -1; }
+        int n = SSL_read((SSL *)s->ssl, dest, cap);
+        if (n > 0) return n;
+        int err = SSL_get_error((SSL *)s->ssl, n);
+        if (err == SSL_ERROR_ZERO_RETURN) return 0;
+        ulvm_net_set_io_error(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE);
+        return -1;
+    }
+#endif
+    return (int)recv(s->fd, (char *)dest, cap, 0);
+}
+
+// Nonblocking TLS handshake step: 1 done (or not TLS), 0 still going, -1 failed.
+static inline int ulvm_net_tls_handshake(ULVMDesktopSocketState *s)
+{
+#if defined(ULVM_NET_TLS_OPENSSL)
+    if (!s->ssl || s->tls_ready) return 1;
+    int rc = SSL_connect((SSL *)s->ssl);
+    if (rc == 1) { s->tls_ready = 1; return 1; }
+    int err = SSL_get_error((SSL *)s->ssl, rc);
+    return (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) ? 0 : -1;
+#else
+    (void)s;
+    return 1;
+#endif
+}
+
+// Prepares TLS on a connecting socket: SNI plus certificate name (or IP) checking for `host`.
+static inline int ulvm_net_tls_attach(ULVMDesktopSocketState *s, const char *host)
+{
+#if defined(ULVM_NET_TLS_OPENSSL)
+    SSL_CTX *ctx = ulvm_net_tls_context();
+    if (!ctx) return 0;
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) return 0;
+    if (!SSL_set_fd(ssl, (int)s->fd)) { SSL_free(ssl); return 0; }
+    unsigned char addr[16];
+    int is_ip = inet_pton(AF_INET, host, addr) == 1 || inet_pton(AF_INET6, host, addr) == 1;
+#if !defined(ULVM_NET_TLS_INSECURE)
+    if (is_ip)
+    {
+        if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host)) { SSL_free(ssl); return 0; }
+    }
+    else if (!SSL_set1_host(ssl, host)) { SSL_free(ssl); return 0; }
+#endif
+    if (!is_ip) SSL_set_tlsext_host_name(ssl, host);
+    SSL_set_connect_state(ssl);
+    s->ssl = ssl;
+    return 1;
+#else
+    (void)s; (void)host;
+    return 0;
+#endif
+}
+
 static inline void ULVM_desktop_net_abort(ULVMNetHandle *h)
 {
     ULVMDesktopSocketState *s = (ULVMDesktopSocketState *)h->host_data;
     if (s)
     {
+        ulvm_net_tls_release(s);
         if (s->fd != ULVM_NET_INVALID_SOCKET) ulvm_net_close_socket(s->fd);
         free(s);
     }
@@ -104,17 +243,26 @@ static inline int ulvm_net_set_nonblocking(ULVMNetSocket fd)
 #endif
 }
 
-static inline int ulvm_net_resolve_numeric(const char *host, uint16_t port,
-                                            int socktype, struct addrinfo **out)
+// Resolves a numeric address or a DNS name. getaddrinfo blocks while the lookup runs. IPv4 results
+// are tried first, since many home networks have broken IPv6.
+static inline int ulvm_net_resolve(const char *host, uint16_t port,
+                                   int socktype, struct addrinfo **out)
 {
     struct addrinfo hints;
     char service[8];
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = socktype;
-    hints.ai_flags = AI_NUMERICHOST;
     snprintf(service, sizeof(service), "%u", (unsigned)port);
-    return getaddrinfo(host, service, &hints, out) == 0;
+    if (getaddrinfo(host, service, &hints, out) != 0 || !*out) return 0;
+    struct addrinfo *prev = NULL;
+    for (struct addrinfo *it = *out; it; prev = it, it = it->ai_next)
+    {
+        if (it->ai_family != AF_INET) continue;
+        if (prev) { prev->ai_next = it->ai_next; it->ai_next = *out; *out = it; }
+        break;
+    }
+    return 1;
 }
 
 static inline void ulvm_net_endpoint_text(const struct sockaddr *sa, char *host,
@@ -142,7 +290,9 @@ static inline int ULVM_desktop_net_open(void *ctx, ULVMNetHandle *h, uint8_t kin
 {
     (void)ctx;
     int type = kind == ULVM_NET_KIND_UDP ? SOCK_DGRAM : SOCK_STREAM;
-    if (kind == ULVM_NET_KIND_HTTP && remote_port == 0) remote_port = 80;
+    if (kind == ULVM_NET_KIND_HTTP && remote_port == 0) remote_port = (flags & ULVM_NET_OPEN_TLS) ? 443 : 80;
+    if ((flags & ULVM_NET_OPEN_TLS) && (kind != ULVM_NET_KIND_HTTP || !ULVM_NET_TLS_SUPPORTED))
+    { h->last_error = kind == ULVM_NET_KIND_HTTP ? ULVM_NET_ERR_UNSUPPORTED : ULVM_NET_ERR_BAD_KIND; return 0; }
     h->remote_port = remote_port;
     h->peer_port = remote_port;
     if (kind != ULVM_NET_KIND_UDP && !(flags & ULVM_NET_OPEN_LISTEN) &&
@@ -185,7 +335,7 @@ static inline int ULVM_desktop_net_open(void *ctx, ULVMNetHandle *h, uint8_t kin
         struct addrinfo *remote = NULL, hints;
         if (remote_host && *remote_host)
         {
-            if (!ulvm_net_resolve_numeric(remote_host, remote_port, type, &remote))
+            if (!ulvm_net_resolve(remote_host, remote_port, type, &remote))
             { h->last_error = ULVM_NET_ERR_IO; free(state); return 0; }
         }
         memset(&hints, 0, sizeof(hints));
@@ -222,6 +372,8 @@ static inline int ULVM_desktop_net_open(void *ctx, ULVMNetHandle *h, uint8_t kin
                 int rc = connect(state->fd, remote->ai_addr, (socklen_t)remote->ai_addrlen);
                 if (rc == 0) h->status = ULVM_NET_STATUS_CONNECTED;
                 else if (!ulvm_net_would_block()) { freeaddrinfo(remote); goto io_error; }
+                if ((flags & ULVM_NET_OPEN_TLS) && !ulvm_net_tls_attach(state, remote_host))
+                { freeaddrinfo(remote); goto io_error; }
             }
             freeaddrinfo(remote);
         }
@@ -232,6 +384,7 @@ static inline int ULVM_desktop_net_open(void *ctx, ULVMNetHandle *h, uint8_t kin
     h->last_error = ULVM_NET_ERR_NONE;
     return 1;
 io_error:
+    ulvm_net_tls_release(state);
     if (state->fd != ULVM_NET_INVALID_SOCKET) ulvm_net_close_socket(state->fd);
     free(state);
     h->last_error = ULVM_NET_ERR_IO;
@@ -269,26 +422,28 @@ static inline void ULVM_desktop_net_poll(void *ctx, ULVMNetHandle *h)
         else if (error) { h->status = ULVM_NET_STATUS_CLOSED; h->last_error = ULVM_NET_ERR_IO; ULVM_desktop_net_abort(h); }
         if (h->status != ULVM_NET_STATUS_CONNECTED) return;
     }
+    if (s->ssl && !s->tls_ready)
+    {
+        int hs = ulvm_net_tls_handshake(s);
+        if (hs < 0)
+        { h->last_error = ULVM_NET_ERR_IO; h->status = ULVM_NET_STATUS_CLOSED; ULVM_desktop_net_abort(h); return; }
+        if (hs == 0) return;
+        s->last_activity_ms = now;
+    }
     if (h->kind == ULVM_NET_KIND_HTTP)
     {
         if (s->http_tx_sent < s->http_tx_len)
         {
-            int n = (int)send(s->fd, (const char *)s->http_tx + s->http_tx_sent,
-                              (int)(s->http_tx_len - s->http_tx_sent),
-#if defined(MSG_NOSIGNAL)
-                              MSG_NOSIGNAL
-#else
-                              0
-#endif
-                              );
+            int n = ulvm_net_stream_send(s, s->http_tx + s->http_tx_sent,
+                                         (int)(s->http_tx_len - s->http_tx_sent));
             if (n > 0) { s->http_tx_sent += (uint32_t)n; s->last_activity_ms = now; }
             else if (n < 0 && !ulvm_net_would_block())
             { h->last_error = ULVM_NET_ERR_IO; h->status = ULVM_NET_STATUS_CLOSED; ULVM_desktop_net_abort(h); return; }
         }
         if (h->rx_len < ULVM_NET_MAX_BUFFER && s->http_raw_len < sizeof(s->http_raw))
         {
-            int n = (int)recv(s->fd, (char *)s->http_raw + s->http_raw_len,
-                              (int)(sizeof(s->http_raw) - s->http_raw_len), 0);
+            int n = ulvm_net_stream_recv(s, s->http_raw + s->http_raw_len,
+                                         (int)(sizeof(s->http_raw) - s->http_raw_len));
             if (n > 0) { s->http_raw_len += (uint32_t)n; s->last_activity_ms = now; }
             else if (n == 0) s->eof = 1;
             else if (!ulvm_net_would_block())
@@ -327,7 +482,7 @@ static inline void ULVM_desktop_net_poll(void *ctx, ULVMNetHandle *h)
             memmove(s->http_raw, s->http_raw + n, s->http_raw_len - n);
             s->http_raw_len -= n;
         }
-        if (s->eof) { h->status = ULVM_NET_STATUS_CLOSED; ULVM_desktop_net_abort(h); }
+        if (s->eof && !s->http_raw_len) { h->status = ULVM_NET_STATUS_CLOSED; ULVM_desktop_net_abort(h); }
         else h->status = h->rx_len ? ULVM_NET_STATUS_READY : ULVM_NET_STATUS_CONNECTED;
         return;
     }
@@ -403,9 +558,10 @@ static inline int ULVM_desktop_http_request(void *ctx, ULVMNetHandle *h, uint8_t
     const char *verb = method == ULVM_NET_HTTP_GET ? "GET" : "POST";
     char host_header[96];
     int ipv6_host = strchr((const char *)h->peer_host, ':') != NULL;
-    if (h->remote_port == 80 && ipv6_host)
+    uint16_t default_port = (h->flags & ULVM_NET_OPEN_TLS) ? 443 : 80;
+    if (h->remote_port == default_port && ipv6_host)
         snprintf(host_header, sizeof(host_header), "[%s]", (const char *)h->peer_host);
-    else if (h->remote_port == 80)
+    else if (h->remote_port == default_port)
         snprintf(host_header, sizeof(host_header), "%s", (const char *)h->peer_host);
     else if (ipv6_host)
         snprintf(host_header, sizeof(host_header), "[%s]:%u", (const char *)h->peer_host, (unsigned)h->remote_port);
@@ -533,7 +689,7 @@ static inline void ULVM_desktop_net_close(void *ctx, ULVMNetHandle *h)
 {
     (void)ctx;
     ULVMDesktopSocketState *s = (ULVMDesktopSocketState *)h->host_data;
-    if (s) { if (s->fd != ULVM_NET_INVALID_SOCKET) ulvm_net_close_socket(s->fd); free(s); }
+    if (s) { ulvm_net_tls_release(s); if (s->fd != ULVM_NET_INVALID_SOCKET) ulvm_net_close_socket(s->fd); free(s); }
     h->host_data = NULL;
 }
 

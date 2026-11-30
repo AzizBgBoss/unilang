@@ -25,6 +25,11 @@ EXAMPLES = [
     ("network_pong_join", ROOT / "examples" / "network" / "pong_multiplayer.c"),
     ("audio", ROOT / "examples" / "audio" / "audio.c"),
     ("pcm", ROOT / "examples" / "audio" / "pcm.c"),
+    ("pcm_stream_demo", ROOT / "examples" / "audio" / "pcm_stream.c"),
+    ("fs_demo", ROOT / "examples" / "fs" / "fs.c"),
+    ("pcm_stream", ROOT / "examples" / "test" / "pcm_stream.c"),
+    ("fs_ops", ROOT / "examples" / "test" / "fs_ops.c"),
+    ("fs_paths", ROOT / "examples" / "test" / "fs_paths.c"),
     ("save_counter", ROOT / "examples" / "save_counter" / "save_counter.c"),
     ("offscreen", ROOT / "examples" / "offscreen" / "offscreen.c"),
     ("test", ROOT / "examples" / "test" / "test.c"),
@@ -117,8 +122,14 @@ def main() -> int:
             args = [str(headless), str(bytecode), "-frames", "1", "-instr", "20000000", "-quiet"]
             if name == "uint64_core":
                 args.extend(["-time-start", "5000000000"])
-            elif name == "pcm":
-                args.extend(["-wav", str(output_dir / "pcm.wav")])   # the host only runs the mixer when it captures audio
+            elif name in ("pcm", "pcm_stream", "pcm_stream_demo"):
+                args.extend(["-wav", str(output_dir / f"{name}.wav")])   # the host only runs the mixer when it captures audio
+            elif name == "fs_ops":
+                args.extend(["-fsdir", str(output_dir / f"{name}.fsroot")])   # confined mode: also tests the sandbox
+            elif name in ("fs_paths", "fs_demo"):
+                scratch = output_dir / f"{name}_cwd"   # real filesystem: start in an empty scratch directory
+                scratch.mkdir(exist_ok=True)
+                args.extend(["-cwd", str(scratch)])
             run = subprocess.run(args,
                                  cwd=ROOT, capture_output=True, text=True, timeout=30)
             diagnostic = run.stdout + run.stderr
