@@ -2612,7 +2612,7 @@ class Compiler:
                 if not isinstance(args[1], c_ast.Constant):
                     raise NotImplementedError("__mem_ptr() size must be a compile-time constant")
                 return self.gen_expr(args[0])
-            if name in ("flag", "setpixel", "exit", "srand", "drawchar", "drawstring", "fillrect", "fillscreen", "fillcircle", "drawrect", "drawline", "blit", "tilemap", "setpalette", "beep", "sfx", "music", "audiostop", "audiopause", "audioresume", "audiovolume", "pcmstop", "pcmvolume", "push"):
+            if name in ("flag", "setpixel", "exit", "srand", "drawchar", "drawstring", "fillrect", "fillscreen", "fillcircle", "drawrect", "drawline", "blit", "tilemap", "setpalette", "beep", "sfx", "music", "audiostop", "audiopause", "audioresume", "audiovolume", "audiosfxbasepitch", "pcmstop", "pcmvolume", "push"):
                 raise NotImplementedError(f"'{name}' does not return a value")
             return self.gen_call(node)
 
@@ -3183,9 +3183,10 @@ class Compiler:
 
     def gen_audio_command(self, call, command):
         args = call.args.exprs if call.args else []
-        required = 1 if command in (2, 6, 7, 8, 10, 11) else 2 if command in (1, 9) else 0
+        required = 1 if command in (2, 6, 7, 8, 10, 11) else 2 if command in (1, 9, 12) else 0
         if len(args) != required and not (command == 2 and 1 <= len(args) <= 3):
             labels = {1: "sfx(id, channel)", 2: "music(pattern[, fade_ms[, channel_mask]])", 6: "audiovolume(volume)", 7: "audiostatus(channel)",
+                      12: "audiosfxbasepitch(sfx_id, base_pitch)",
                       8: "pcmstop(voice)", 9: "pcmvolume(voice, volume)", 10: "pcmstatus(voice)",
                       11: "pcmfree(voice)"}
             label = labels.get(command, "audio command")
@@ -4190,6 +4191,8 @@ class Compiler:
                 self.gen_audio_command(node, 5)
             elif name == "audiovolume":
                 self.gen_audio_command(node, 6)
+            elif name == "audiosfxbasepitch":
+                self.gen_audio_command(node, 12)
             elif name == "pcmstop":
                 self.gen_audio_command(node, 8)
             elif name == "pcmvolume":

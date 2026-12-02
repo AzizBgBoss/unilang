@@ -18,6 +18,9 @@ static int save_failure;
 static int load_failure;
 static char output_buffer[512];
 static size_t output_length;
+static uint8_t observed_audio_command;
+static uint32_t observed_audio_a;
+static uint32_t observed_audio_b;
 
 static int save_callback(uint8_t *data, uint32_t len)
 {
@@ -52,6 +55,14 @@ static void output_char(char c)
 {
     if (output_length < sizeof(output_buffer))
         output_buffer[output_length++] = c;
+}
+
+static uint32_t capture_audio_command(uint8_t command, uint32_t a, uint32_t b)
+{
+    observed_audio_command = command;
+    observed_audio_a = a;
+    observed_audio_b = b;
+    return 0;
 }
 
 static void emit_setreg(uint8_t *program, size_t *pos, uint8_t reg, uint32_t value)
@@ -387,13 +398,14 @@ static void test_audio_engine(void)
 {
     Uniaudio audio;
     uniaudio_init(&audio);
-    uint8_t sfx[UNIAUDIO_SFX_BYTES] = {0, 16, 0, 0};
+    uint8_t sfx[UNIAUDIO_SFX_BYTES] = {0, 0x0E, 0, 0};
     for (uint32_t i = 0; i < UNIAUDIO_SFX_NOTES; i++)
     {
         sfx[4 + i * 2] = 0xF9;
         sfx[5 + i * 2] = 0x0E;
     }
     assert(uniaudio_load(&audio, 0, 0, sfx, sizeof(sfx)));
+    assert(audio.sfx_base_pitch[0] == 36);
     uint8_t music[UNIAUDIO_MUSIC_BYTES] = {0, 65, 66, 67};
     assert(uniaudio_load(&audio, 1, 0, music, sizeof(music)));
     assert(uniaudio_command(&audio, ULVM_AUDIO_SFX, 0, UINT32_MAX) == 0);
@@ -402,6 +414,16 @@ static void test_audio_engine(void)
     assert(uniaudio_command(&audio, ULVM_AUDIO_STATUS, 1, 0) == 0);
     assert(uniaudio_command(&audio, ULVM_AUDIO_SFX, 0, UINT32_MAX) == 0);
     assert(uniaudio_command(&audio, ULVM_AUDIO_STATUS, 2, 0) == 0);
+    assert(uniaudio_command(&audio, ULVM_AUDIO_SFX_BASE_PITCH, 0, 24) == 0);
+    assert(audio.sfx_base_pitch[0] == 24);
+    assert(uniaudio_command(&audio, ULVM_AUDIO_SFX, 0, 0) == 0);
+    assert(audio.channels[0].phase_increment == uniaudio_pitch_increment(24u));
+    assert(uniaudio_command(&audio, ULVM_AUDIO_SFX_BASE_PITCH, 64, 24) == UINT32_MAX);
+    assert(uniaudio_command(&audio, ULVM_AUDIO_SFX_BASE_PITCH, 0, 128) == UINT32_MAX);
+    assert(uniaudio_load(&audio, 0, 0, sfx, sizeof(sfx)));
+    assert(audio.sfx_base_pitch[0] == 36);
+    assert(uniaudio_command(&audio, ULVM_AUDIO_SFX, 0, 0) == 0);
+    assert(audio.channels[0].phase_increment == uniaudio_pitch_increment(36u));
     int16_t samples[2048];
     uniaudio_render(&audio, samples, 2048);
     int nonzero = 0, crossings = 0;
@@ -411,7 +433,7 @@ static void test_audio_engine(void)
         if (i && samples[i - 1] < 0 && samples[i] >= 0)
             crossings++;
     }
-    assert(nonzero && crossings >= 35 && crossings <= 55);
+    assert(nonzero && crossings >= 1 && crossings <= 10);
     assert(uniaudio_command(&audio, ULVM_AUDIO_MUSIC, 0, 0) == 0);
     assert(uniaudio_command(&audio, ULVM_AUDIO_STATUS, UINT32_MAX, 0) == 0);
     uniaudio_command(&audio, ULVM_AUDIO_PAUSE, 0, 0);
@@ -427,6 +449,30 @@ static void test_audio_engine(void)
     assert(audio.beep_active);
     uniaudio_render(&audio, beep_samples, 1);
     assert(audio.beep_active == 0);
+}
+
+static void test_audio_base_pitch_opcode(void)
+{
+    uint8_t program[18];
+    size_t pos = 0;
+    emit_setreg(program, &pos, 0, 0);
+    emit_setreg(program, &pos, 1, 24);
+    program[pos++] = 0x2B;
+    program[pos++] = ULVM_AUDIO_SFX_BASE_PITCH;
+    program[pos++] = 0;
+    program[pos++] = 1;
+    program[pos++] = 2;
+    program[pos++] = 0xFF;
+
+    UnilangVM vm;
+    ULVM_init(&vm, output_char, read_byte);
+    ulvm_setflag(&vm, 2, 2);
+    ULVM_set_audio(&vm, NULL, capture_audio_command, NULL);
+    ULVM_set_rom(&vm, program, (uint32_t)pos);
+    ULVM_run(&vm, 100);
+    assert(!vm.faulted);
+    assert(observed_audio_command == ULVM_AUDIO_SFX_BASE_PITCH);
+    assert(observed_audio_a == 0 && observed_audio_b == 24);
 }
 
 static Uniaudio pcm_test_audio;
@@ -818,6 +864,7 @@ int main(void)
     test_indirect_control_flow();
     test_value_stack();
     test_audio_engine();
+    test_audio_base_pitch_opcode();
     test_pcm_engine();
     test_pcm_opcode();
     test_music_markers();

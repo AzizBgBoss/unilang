@@ -378,10 +378,11 @@ live across statements.
     music patterns; `index` is the first slot to fill. `data` may be a const
     ROM array or a RAM array, and `length` must be a multiple of that record's
     size. The call returns `1` on success, `0` on invalid data or unsupported
-    mode. The record format is PICO-8's binary cartridge layout: each SFX is
-    68 bytes (filter, speed, loop start, exclusive loop end, then 32 little-endian
-    16-bit notes); each music pattern is four channel bytes. In each note,
-    bits 0-5 are pitch, 6-8 waveform, 9-11 volume, 12-14 effect, and bit 15
+    mode. The record format is based on PICO-8's binary cartridge layout: each
+    SFX is 68 bytes (32 little-endian 16-bit notes followed by mode, speed, loop
+    start and exclusive loop end); each music pattern is four channel bytes.
+    In each note, bits 0-5 are pitch, 6-8 waveform, 9-11 volume, 12-14 effect,
+    and bit 15
     custom waveform. SFX speed is measured in 120 Hz ticks per note (`0`
     uses `16`). Music channel bytes hold an SFX ID in bits 0-5 (values
     `64..68` are silent channels) and pattern flags in bit 7: channel 0 marks
@@ -396,6 +397,10 @@ live across statements.
     to `audioload(0, 0, smb_audio_sfx, sizeof(smb_audio_sfx))` and
     `audioload(1, 0, smb_audio_music, sizeof(smb_audio_music))`. Banks can be
     loaded in one call when the data is contiguous and record-aligned.
+  - `audiosfxbasepitch(sfx_id, base_pitch)` — choose the MIDI pitch represented
+    by note value 0 for a loaded SFX. The default is 36 (C2), so existing sound
+    data is unchanged; note values 0..63 cover `base_pitch` through
+    `base_pitch + 63`. Set the base after loading and before playback.
   - `sfx(id, channel)` — play an SFX on channel `0..3`; channel `-1` chooses a
     free channel, replacing channel 0 if all four are busy.
   - `music(pattern)` — play a music pattern; `music(-1)` stops music channels.

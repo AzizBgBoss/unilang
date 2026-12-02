@@ -134,6 +134,7 @@ typedef struct
 typedef struct
 {
     UniaudioSfx sfx[UNIAUDIO_SFX_COUNT];
+    uint8_t sfx_base_pitch[UNIAUDIO_SFX_COUNT];
     UniaudioPattern music[UNIAUDIO_MUSIC_COUNT];
     UniaudioChannel channels[UNIAUDIO_CHANNELS];
     uint8_t music_playing;
@@ -193,6 +194,7 @@ static inline void uniaudio_init(Uniaudio *audio)
     audio->music_volume = 255;
     audio->music_allowed = 15;
     audio->fade_gain = 256;
+    memset(audio->sfx_base_pitch, 36, sizeof(audio->sfx_base_pitch));
     for (uint32_t i = 0; i < UNIAUDIO_CHANNELS; i++)
         audio->channels[i].noise = 0x9E3779B9u ^ (i + 1u);
 }
@@ -208,6 +210,7 @@ static inline int uniaudio_load(Uniaudio *audio, uint8_t kind, uint8_t index,
     {
         memcpy(audio->sfx[index].bytes, data, len);
         audio->sfx[index].loaded = 1;
+        audio->sfx_base_pitch[index] = 36;
         return 1;
     }
 
@@ -264,12 +267,13 @@ static inline void uniaudio_start_note(Uniaudio *audio, uint8_t channel)
     voice->effect = (uint8_t)((note >> 12) & 7u);
     voice->samples_total = uniaudio_note_samples(audio, voice->sfx);
     voice->samples_left = voice->samples_total;
-    voice->phase_increment = uniaudio_pitch_increment((uint8_t)(pitch + 36u));
+    uint8_t base_pitch = audio->sfx_base_pitch[voice->sfx];
+    voice->phase_increment = uniaudio_pitch_increment((uint8_t)(pitch + base_pitch));
     voice->phase_increment_end = voice->phase_increment;
     if (voice->effect == UNIAUDIO_EFFECT_SLIDE && voice->note > 0)
     {
         uint8_t prev_pitch = (uint8_t)(uniaudio_note_word(sfx, (uint8_t)(voice->note - 1u)) & 0x3Fu);
-        voice->phase_increment = uniaudio_pitch_increment((uint8_t)(prev_pitch + 36u));
+        voice->phase_increment = uniaudio_pitch_increment((uint8_t)(prev_pitch + base_pitch));
     }
     else if (voice->effect == UNIAUDIO_EFFECT_DROP)
         voice->phase_increment_end /= 2u;
@@ -670,6 +674,11 @@ static inline uint32_t uniaudio_command(Uniaudio *audio, uint8_t command, uint32
         if (a < UNIAUDIO_CHANNELS && audio->channels[a].active)
             return audio->channels[a].sfx;
         return UINT32_MAX;
+    case 12: // audiosfxbasepitch(sfx, base_pitch)
+        if (a >= UNIAUDIO_SFX_COUNT || !audio->sfx[a].loaded || b > 127u)
+            return UINT32_MAX;
+        audio->sfx_base_pitch[a] = (uint8_t)b;
+        break;
 #if UNIAUDIO_PCM_VOICES > 0
     case 8: // pcmstop(voice)
         if (a >= UNIAUDIO_PCM_VOICES)
@@ -920,7 +929,8 @@ static inline void uniaudio_render(Uniaudio *audio, int16_t *output, uint32_t sa
                 uint8_t pitch = (uint8_t)(uniaudio_note_word(audio->sfx[voice->sfx].bytes,
                                                              (uint8_t)((voice->note & ~3u) | arp_step)) &
                                           0x3Fu);
-                voice->phase += uniaudio_pitch_increment((uint8_t)(pitch + 36u));
+                voice->phase += uniaudio_pitch_increment(
+                    (uint8_t)(pitch + audio->sfx_base_pitch[voice->sfx]));
             }
             else
                 voice->phase += voice->phase_increment;

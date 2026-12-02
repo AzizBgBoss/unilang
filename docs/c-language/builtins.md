@@ -445,6 +445,11 @@ Use `flag(2, 1)` for tones only, `flag(2, 2)` for the SFX/music engine, or
   non-looping channel ends, and when a song stops, its other channels are cut.
 - `audiostop()`, `audiopause()`, `audioresume()` — stop, pause, or resume.
 - `audiovolume(0..255)` — set master volume.
+- `audiosfxbasepitch(sfx_id, base_pitch)` — set the MIDI pitch played by note
+  value 0 for a loaded SFX. Note values 0..63 play `base_pitch` through
+  `base_pitch + 63`; `base_pitch` must be 0..127. Newly loaded SFX default to
+  36 (C2), preserving existing sound data. Set the base after `audioload()` and
+  before playing the SFX or its music pattern.
 - `audiostatus(channel)` — return the SFX playing on channel `0..3`, the
   current music pattern for `-1`, or `0xFFFFFFFF` if idle.
 
@@ -544,9 +549,10 @@ pcmunalloc();
 See [`examples/audio/pcm_stream.c`](../../examples/audio/pcm_stream.c).
 
 The binary format is PICO-8-compatible for SFX and music records. Each SFX
-record contains filter, speed, loop start/end, and 32 little-endian 16-bit
-notes. The VM passes records to the host; it does not retain the audio bank in
-RAM. The current synth approximates custom waveforms with triangle waves.
+record contains 32 little-endian 16-bit notes followed by the mode/filter byte,
+speed, and loop start/end. The VM passes records to the host; it does not
+retain the audio bank in RAM. The current synth approximates custom waveforms
+with triangle waves.
 The SFX filters are approximations of PICO-8's: byte 64 bit 1 is noiz, bit 2
 buzz, bits 3-4 detune (a second oscillator slightly sharp), bits 5-6 reverb (an
 echo after 2 or 4 ticks), and bit 7 of the loop bytes 66 and 67 is dampen (a low

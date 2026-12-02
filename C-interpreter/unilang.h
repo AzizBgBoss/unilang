@@ -601,7 +601,8 @@ enum ULVM_AUDIO_COMMANDS
     ULVM_AUDIO_PCM_STOP,      // audio mode 3 only
     ULVM_AUDIO_PCM_VOLUME,
     ULVM_AUDIO_PCM_STATUS,
-    ULVM_AUDIO_PCM_FREE       // bytes a streamed voice can still accept
+    ULVM_AUDIO_PCM_FREE,      // bytes a streamed voice can still accept
+    ULVM_AUDIO_SFX_BASE_PITCH
 };
 
 enum ULVM_AUDIO_DATA_KINDS
@@ -4091,7 +4092,9 @@ static inline int ULVM_run(UnilangVM *vm, uint32_t budget)
         uint8_t rb = (uint8_t)ULVM_NEXTBYTE();
         uint8_t rresult = (uint8_t)ULVM_NEXTBYTE();
         uint8_t mode = ulvm_getflag(vm, 2);
-        ULVM_R(rresult) = mode >= 2 && (command < ULVM_AUDIO_PCM_STOP || mode == 3) && vm->audio_command
+        ULVM_R(rresult) = mode >= 2 &&
+            (command < ULVM_AUDIO_PCM_STOP || command == ULVM_AUDIO_SFX_BASE_PITCH || mode == 3) &&
+            vm->audio_command
             ? vm->audio_command(command, ULVM_R(ra), ULVM_R(rb)) : UINT32_MAX;
         ULVM_NEXT();
     }
