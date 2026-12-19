@@ -41,6 +41,7 @@ EXAMPLES = [
     ("tilemap", ROOT / "examples" / "test" / "tilemap.c"),
     ("predefined_names", ROOT / "examples" / "test" / "predefined_names.c"),
     ("union", ROOT / "examples" / "test" / "union.c"),
+    ("nested_aggregate_init", ROOT / "examples" / "test" / "nested_aggregate_init.c"),
     ("system_random_time", ROOT / "examples" / "test" / "system_random_time.c"),
     ("value_stack", ROOT / "examples" / "test" / "value_stack.c"),
     ("switch_dispatch", ROOT / "examples" / "test" / "switch_dispatch.c"),

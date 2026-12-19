@@ -388,8 +388,13 @@ typedef uint32_t (*vm_pcm_alloc)(uint32_t bytes);
 // Free the stream buffer and stop any voice using it. Returns 1 if a buffer was allocated, else 0.
 typedef uint32_t (*vm_pcm_unalloc)(void);
 
+#ifndef ULVM_NET_MAX_HANDLES
 #define ULVM_NET_MAX_HANDLES 8u
+#endif
+#ifndef ULVM_NET_MAX_BUFFER
 #define ULVM_NET_MAX_BUFFER 2048u
+#endif
+
 #define ULVM_NET_MAX_HOST 64u
 #define ULVM_NET_MAX_TRANSFER ULVM_NET_MAX_BUFFER
 #define ULVM_NET_DEFAULT_LOCAL_PORT 0u

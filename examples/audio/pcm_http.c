@@ -1,8 +1,7 @@
 /* Streams a raw unsigned 8-bit mono PCM file at 16000 Hz over HTTP into a streamed voice.
    Serve the folder that holds file.pcm first, for example:
        python -m http.server 8000
-   Change the URL below to match. The desktop host accepts http:// and https:// URLs and DNS
-   names; the ESP32 host takes numeric IPv4 http:// URLs only. */
+    Then run this program, and you should hear the audio. */
 
 uint8 chunk[256];
 

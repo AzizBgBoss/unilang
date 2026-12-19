@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unilang compiler</title>
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<style>
+  :root { --bg:#12141a; --panel:#1b1f29; --line:#2c3342; --fg:#e4e8f0; --dim:#8a93a6; --acc:#4da3ff; --err:#ff6b6b; --ok:#5ad19a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
+  header { padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; }
+  #status { color:var(--dim); font-size:12px; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:10px; padding:10px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px; min-width:0; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 8px; }
+  textarea, input[type=text], select { width:100%; background:#0e1016; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:6px; font:13px ui-monospace, Consolas, monospace; }
+  #code { height:340px; resize:vertical; tab-size:4; white-space:pre; }
+  label { display:block; font-size:12px; color:var(--dim); margin:6px 0 2px; }
+  label.inline { display:flex; gap:6px; align-items:center; color:var(--fg); }
+  button { background:var(--acc); color:#04121f; border:0; border-radius:4px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  button.sec { background:#2a3040; color:var(--fg); font-weight:400; padding:5px 9px; }
+  button:disabled { opacity:.4; cursor:default; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  #log { background:#0a0c10; border:1px solid var(--line); border-radius:4px; height:240px; overflow:auto; padding:6px; font:12px ui-monospace, Consolas, monospace; white-space:pre-wrap; word-break:break-word; }
+  .err { color:var(--err); } .ok { color:var(--ok); }
+  #files div { display:flex; gap:6px; align-items:center; padding:3px 0; font:13px ui-monospace, Consolas, monospace; }
+  #files span { flex:1; overflow:hidden; text-overflow:ellipsis; }
+  #picker { display:none; }
+  .full { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>unilang compiler</h1>
+  <span id="status">starting...</span>
+</header>
+
+<main>
+  <section>
+    <h2>C source (main.c)</h2>
+    <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off">#include <stdio.h>
+
+int main()
+{
+    printf("Hello, unilang!\n");
+    return 0;
+}
+</textarea>
+    <div class="row">
+      <button id="go" disabled>Compile</button>
+      <button id="dl" class="sec" disabled>Download .ulc</button>
+      <input id="outname" type="text" value="out.ulc" style="width:120px">
+    </div>
+  </section>
+
+  <section>
+    <h2>Options</h2>
+    <label>Optimization</label>
+    <select id="opt">
+      <option value="">default (optimized)</option>
+      <option value="-O0">-O0 (no optimizer)</option>
+      <option value="-Os">-Os (share functions)</option>
+    </select>
+    <label>Defines (space separated, NAME or NAME=value)</label>
+    <input id="defs" type="text" placeholder="DEBUG SPEED=3">
+    <label>Include dirs inside the workspace (space separated)</label>
+    <input id="incs" type="text" placeholder="/work">
+    <label class="inline" style="margin-top:8px"><input id="allc" type="checkbox"> Compile every .c/.cpp in the workspace (main.c included)</label>
+
+    <h2 style="margin-top:14px">Workspace files (headers, extra sources)</h2>
+    <input id="upload" type="file" multiple>
+    <div id="files"></div>
+  </section>
+
+  <section class="full" id="picker">
+    <h2>Compiler sources needed</h2>
+    <div>Could not fetch compiler.py, preprocessor.py and optimizer.py from this page's folder (normal when opened from file://). Select all three; they are cached in this browser afterwards.</div>
+    <div class="row"><input id="srcpick" type="file" accept=".py" multiple></div>
+  </section>
+
+  <section class="full">
+    <h2>Console</h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+const PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/";
+const SRC_FILES = ["compiler.py", "preprocessor.py", "optimizer.py"];
+const $ = id => document.getElementById(id);
+let py = null;
+let lastBytes = null;
+
+function log(msg, cls) {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = msg;
+  $("log").appendChild(d);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+function status(s) { $("status").textContent = s; }
+
+// ---- editor persistence -------------------------------------------------
+try {
+  const saved = localStorage.getItem("ulc_code");
+  if (saved !== null) $("code").value = saved;
+} catch (e) {}
+let saveTimer = null;
+$("code").addEventListener("input", () => {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { try { localStorage.setItem("ulc_code", $("code").value); } catch (e) {} }, 400);
+});
+$("code").addEventListener("keydown", e => {
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const t = e.target, s = t.selectionStart;
+    t.value = t.value.slice(0, s) + "    " + t.value.slice(t.selectionEnd);
+    t.selectionStart = t.selectionEnd = s + 4;
+  }
+});
+
+// ---- compiler sources ---------------------------------------------------
+async function fetchSources() {
+  const out = {};
+  try {
+    for (const n of SRC_FILES) {
+      const r = await fetch(n, { cache: "no-store" });
+      if (!r.ok) throw new Error(n + ": HTTP " + r.status);
+      out[n] = await r.text();
+    }
+    try { localStorage.setItem("ulc_sources", JSON.stringify(out)); } catch (e) {}
+    log("Loaded compiler sources from this folder.");
+    return out;
+  } catch (e) {
+    let cached = null;
+    try { cached = JSON.parse(localStorage.getItem("ulc_sources") || "null"); } catch (e2) {}
+    if (cached && SRC_FILES.every(n => cached[n])) {
+      log("Using cached compiler sources (" + e.message + ").");
+      return cached;
+    }
+    return null;
+  }
+}
+
+$("srcpick").addEventListener("change", async ev => {
+  const out = {};
+  for (const f of ev.target.files) out[f.name] = await f.text();
+  const missing = SRC_FILES.filter(n => !out[n]);
+  if (missing.length) { log("Still missing: " + missing.join(", "), "err"); return; }
+  try { localStorage.setItem("ulc_sources", JSON.stringify(out)); } catch (e) {}
+  $("picker").style.display = "none";
+  boot(out);
+});
+
+// ---- Pyodide ------------------------------------------------------------
+async function boot(sources) {
+  try {
+    status("loading Pyodide...");
+    log("Loading Pyodide...");
+    py = await loadPyodide({ indexURL: PYODIDE_URL });
+    py.setStdout({ batched: s => log(s) });
+    py.setStderr({ batched: s => log(s, "err") });
+    status("installing pycparser...");
+    log("Installing pycparser...");
+    await py.loadPackage("micropip");
+    await py.runPythonAsync("import micropip\nawait micropip.install('pycparser')");
+    py.FS.mkdirTree("/compiler");
+    py.FS.mkdirTree("/work");
+    for (const n of SRC_FILES) py.FS.writeFile("/compiler/" + n, sources[n]);
+    py.runPython("import sys\nif '/compiler' not in sys.path:\n    sys.path.insert(0, '/compiler')\nimport compiler");
+    $("go").disabled = false;
+    status("ready");
+    log("Ready.", "ok");
+    refreshFiles();
+  } catch (e) {
+    status("failed");
+    log("Startup failed: " + e.message, "err");
+  }
+}
+
+async function start() {
+  const sources = await fetchSources();
+  if (sources) boot(sources);
+  else { $("picker").style.display = "block"; status("waiting for compiler sources"); }
+}
+
+// ---- workspace ----------------------------------------------------------
+function workspaceList() {
+  return py.FS.readdir("/work").filter(n => n !== "." && n !== ".." && n !== "out.ulc" && n !== "main.c");
+}
+function refreshFiles() {
+  const box = $("files");
+  box.textContent = "";
+  for (const n of workspaceList()) {
+    const row = document.createElement("div");
+    const name = document.createElement("span");
+    name.textContent = n;
+    row.appendChild(name);
+    if (/\.(c|cpp|h)$/i.test(n)) {
+      const open = document.createElement("button");
+      open.className = "sec"; open.textContent = "open";
+      open.onclick = () => {
+        $("code").value = new TextDecoder().decode(py.FS.readFile("/work/" + n));
+        $("code").dispatchEvent(new Event("input"));
+      };
+      row.appendChild(open);
+    }
+    const del = document.createElement("button");
+    del.className = "sec"; del.textContent = "x";
+    del.onclick = () => { py.FS.unlink("/work/" + n); refreshFiles(); };
+    row.appendChild(del);
+    box.appendChild(row);
+  }
+}
+$("upload").addEventListener("change", async ev => {
+  if (!py) { log("Wait until the compiler is ready.", "err"); return; }
+  for (const f of ev.target.files) {
+    py.FS.writeFile("/work/" + f.name, new Uint8Array(await f.arrayBuffer()));
+    log("Added " + f.name + " to /work");
+  }
+  ev.target.value = "";
+  refreshFiles();
+});
+
+// ---- compile ------------------------------------------------------------
+function compile() {
+  $("go").disabled = true;
+  $("dl").disabled = true;
+  lastBytes = null;
+  status("compiling...");
+  // let the UI repaint before the blocking compile
+  setTimeout(() => {
+    try {
+      py.FS.writeFile("/work/main.c", $("code").value);
+      try { py.FS.unlink("/work/out.ulc"); } catch (e) {}
+      const args = ["compiler.py", $("allc").checked ? "/work" : "/work/main.c", "-o", "/work/out.ulc"];
+      if ($("opt").value) args.push($("opt").value);
+      for (const d of $("incs").value.split(/\s+/).filter(Boolean)) args.push("-I" + d);
+      for (const d of $("defs").value.split(/\s+/).filter(Boolean)) args.push("-D" + d);
+      py.globals.set("_args_json", JSON.stringify(args));
+      py.runPython([
+        "import sys, json",
+        "sys.argv = json.loads(_args_json)",
+        "try:",
+        "    compiler.main()",
+        "except SystemExit:",
+        "    pass"
+      ].join("\n"));
+      if (py.FS.analyzePath("/work/out.ulc").exists) {
+        lastBytes = py.FS.readFile("/work/out.ulc");
+        $("dl").disabled = false;
+        status("done (" + lastBytes.length + " bytes)");
+      } else {
+        status("compile failed");
+      }
+    } catch (e) {
+      log(e.message, "err");
+      status("compiler crashed");
+    }
+    $("go").disabled = false;
+  }, 30);
+}
+
+$("go").addEventListener("click", compile);
+$("dl").addEventListener("click", () => {
+  if (!lastBytes) return;
+  const url = URL.createObjectURL(new Blob([lastBytes], { type: "application/octet-stream" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = $("outname").value.trim() || "out.ulc";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+});
+
+if (typeof loadPyodide === "undefined") {
+  status("failed");
+  log("Could not load Pyodide from the CDN. Check your connection.", "err");
+} else {
+  start();
+}
+</script>
+</body>
+</html>

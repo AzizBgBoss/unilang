@@ -1491,21 +1491,11 @@ class Compiler:
                 return self.const_arrays[node.name]["elem_bytes"]
             return None
         if isinstance(node, c_ast.StructRef):
-            base = getattr(node, "expr", getattr(node, "name", None))
-            base_type = self.resolve_type_for_expr(base)
-            if isinstance(base_type, c_ast.TypeDecl) and self.is_aggregate_node(base_type.type):
-                field_decl = None
-                for decl in base_type.type.decls or []:
-                    if decl.name == node.field.name:
-                        field_decl = decl
-                        break
-                if field_decl is None:
-                    return None
-                if isinstance(field_decl.type, c_ast.ArrayDecl):
-                    return self.type_size(field_decl.type.type)
-                if isinstance(field_decl.type, c_ast.PtrDecl):
-                    return self.ptr_pointee_size(field_decl.type)
-                return None
+            field_type = self.resolve_type_for_expr(node)
+            if isinstance(field_type, c_ast.ArrayDecl):
+                return self.type_size(field_type.type)
+            if isinstance(field_type, c_ast.PtrDecl):
+                return self.ptr_pointee_size(field_type)
             return None
         if isinstance(node, c_ast.ArrayRef):
             result_type = self.resolve_type_for_expr(node)
@@ -1569,6 +1559,11 @@ class Compiler:
         therefore can't be used through a (RAM-only) pointer."""
         if isinstance(node, c_ast.Constant):
             return node.type == "string"
+        if isinstance(node, c_ast.ArrayRef):
+            return self.const_array_access(node) is not None or self.expr_is_rom(node.name)
+        if isinstance(node, c_ast.StructRef):
+            base = getattr(node, "expr", getattr(node, "name", None))
+            return self.expr_is_rom(base)
         if isinstance(node, c_ast.BinaryOp) and node.op in ("+", "-"):
             return self.expr_is_rom(node.left) or self.expr_is_rom(node.right)
         if isinstance(node, c_ast.Cast):
@@ -2213,7 +2208,10 @@ class Compiler:
                     self.emit_set_const(RA, result)
                     self.emit("floatcast", fmt, fmt, RC, RA)
                 return result
-            self.emit(f"loadregi{self._reg_width(field_size)}", RA, RB)
+            if self.expr_is_rom(base):
+                self.emit(f"romread{field_size * 8}", RA, RB)
+            else:
+                self.emit(f"loadregi{self._reg_width(field_size)}", RA, RB)
             result = self.alloc_temp(field_size, self.type_format(field_decl.type) if field_decl is not None else None)
             self.emit_store(RB, result, field_size)
             return result
@@ -2251,7 +2249,10 @@ class Compiler:
                     self.emit_set_const(RA, result)
                     self.emit("floatcast", fmt, fmt, RC, RA)
                 return result
-            self.emit(f"loadregi{self._reg_width(elem_bytes)}", RA, RB)
+            if self.expr_is_rom(node):
+                self.emit(f"romread{elem_bytes * 8}", RA, RB)
+            else:
+                self.emit(f"loadregi{self._reg_width(elem_bytes)}", RA, RB)
             result = self.alloc_temp(elem_bytes, self.type_format(self.resolve_type_for_expr(node)))
             self.emit_store(RB, result, elem_bytes)
             return result
@@ -3334,7 +3335,13 @@ class Compiler:
             total_bytes = self.var_sizes[name]
             self.gen_draw_common(x_node, y_node, "const", base_addr, total_bytes, 0, color_node)
         else:
-            raise NotImplementedError("drawstring() requires a string literal or a char[] variable")
+            string_type = self.resolve_type_for_expr(str_node) or self.expr_type(str_node)
+            if not isinstance(string_type, c_ast.ArrayDecl) or self.type_size(string_type.type) != 1:
+                raise NotImplementedError("drawstring() requires a string literal or char[] value")
+            length = self.const_value(string_type.dim, "drawstring array size")
+            address = self.gen_expr(str_node)
+            source = 1 if self.expr_is_rom(str_node) else 0
+            self.gen_draw_common(x_node, y_node, "load", address, length, source, color_node)
 
     # -- functions (compiled by inlining at each call site) -----------------------
     def gen_call(self, node, allow_void=False):
@@ -3789,14 +3796,104 @@ class Compiler:
         raw = self.const_scalar_bytes(init, type_node)
         return [int.from_bytes(raw, "big")]
 
-    def gen_array_init(self, node, addr, elem, count):
-        init = node.init
+    def const_initializer_data(self, init, type_node):
+        if isinstance(type_node, c_ast.PtrDecl):
+            if isinstance(init, c_ast.InitList):
+                if len(init.exprs) > 1:
+                    raise NotImplementedError("pointer initializer has too many values")
+                if not init.exprs:
+                    init = c_ast.Constant(type="int", value="0")
+                else:
+                    init = init.exprs[0]
+            target = init.expr if isinstance(init, c_ast.UnaryOp) and init.op == "&" else init
+            if isinstance(target, c_ast.ID) and target.name in self.const_arrays:
+                return bytes(self.type_size(type_node)), [(0, target.name)]
+            if isinstance(init, c_ast.Constant) and init.type == "string":
+                name = f"__const_string_{len(self.rom_data)}"
+                self.add_const_array(name, TYPE_BYTES["char"], self.string_bytes(init) + [0])
+                return bytes(self.type_size(type_node)), [(0, name)]
+            if self.try_const(init) == 0:
+                return bytes(self.type_size(type_node)), []
+            raise NotImplementedError("constant pointer fields must refer to ROM arrays or be null")
+
+        if isinstance(type_node, c_ast.ArrayDecl):
+            elem_size = self.type_size(type_node.type)
+            count = self.array_count(type_node, init)
+            out = bytearray(elem_size * count)
+            relocations = []
+            if isinstance(init, c_ast.Constant) and init.type == "string":
+                if elem_size != TYPE_BYTES["char"]:
+                    raise NotImplementedError("string initializers require char arrays")
+                data = self.string_bytes(init) + [0]
+                if len(data) > count:
+                    raise NotImplementedError("string is too long for array")
+                out[:len(data)] = bytes(data)
+                return bytes(out), relocations
+            if not isinstance(init, c_ast.InitList):
+                raise NotImplementedError("constant array fields need a list or string initializer")
+            for index, value in enumerate(init.exprs):
+                if index >= count:
+                    raise NotImplementedError("too many values for constant array field")
+                raw, refs = self.const_initializer_data(value, type_node.type)
+                offset = index * elem_size
+                out[offset:offset + min(elem_size, len(raw))] = raw[:elem_size]
+                relocations.extend((offset + ref_offset, target) for ref_offset, target in refs)
+            return bytes(out), relocations
+
+        aggregate = self.canonical_aggregate(type_node) if self.is_aggregate_node(type_node) else \
+            self.resolve_struct_type(type_node)
+        if aggregate is not None:
+            if not isinstance(init, c_ast.InitList):
+                raise NotImplementedError("aggregate initializers must use {...}")
+            fields = [field for field in (aggregate.decls or []) if field.name is not None]
+            if isinstance(aggregate, c_ast.Union):
+                fields = fields[:1]
+            if len(init.exprs) > len(fields):
+                raise NotImplementedError("too many values for constant aggregate")
+            out = bytearray(self.struct_size(aggregate))
+            relocations = []
+            for index, value in enumerate(init.exprs):
+                field = fields[index]
+                info = self.struct_field_info(aggregate, field.name)
+                raw, refs = self.const_initializer_data(value, field.type)
+                out[info["offset"]:info["offset"] + info["size"]] = raw[:info["size"]]
+                relocations.extend((info["offset"] + ref_offset, target) for ref_offset, target in refs)
+            return bytes(out), relocations
+
+        if isinstance(init, c_ast.InitList):
+            if len(init.exprs) > 1:
+                raise NotImplementedError("scalar initializer has too many values")
+            if not init.exprs:
+                init = c_ast.Constant(type="int", value="0")
+            else:
+                init = init.exprs[0]
+        return self.const_scalar_bytes(init, type_node), []
+
+    def flatten_const_aggregate_values(self, init, element_type):
+        if not isinstance(init, c_ast.InitList):
+            raise NotImplementedError("constant aggregate arrays need a {...} initializer")
+        values = []
+        relocations = []
+        element_size = self.type_size(element_type)
+        for index, item in enumerate(init.exprs):
+            raw, refs = self.const_initializer_data(item, element_type)
+            if len(raw) > element_size:
+                raise NotImplementedError("constant aggregate initializer is too large")
+            values.append(int.from_bytes(raw, "big"))
+            relocations.extend((index * element_size + offset, target) for offset, target in refs)
+        return values, relocations
+
+    def gen_array_init(self, init, addr, array_type, count=None):
+        elem_type = array_type.type
+        elem = self.type_size(elem_type)
+        if count is None:
+            count = self.array_count(array_type, init)
         if isinstance(init, c_ast.Constant) and init.type == "string":
             if elem != 1:
                 raise NotImplementedError("only char arrays can be initialized from a string literal")
             data = self.string_bytes(init) + [0]
             if len(data) > count:
-                raise NotImplementedError(f"string is too long for array '{node.name}'")
+                raise NotImplementedError("string is too long for array")
             if not self.at_global_scope:
                 data += [0] * (count - len(data))
             if all(b < 128 for b in data):
@@ -3804,11 +3901,12 @@ class Compiler:
                 return
             items = [("const", b) for b in data]
         elif isinstance(init, c_ast.InitList):
-            items = [("expr", e) for e in init.exprs]
+            consumed = self.gen_aggregate_values(init.exprs, 0, array_type, addr, count)
+            if consumed < len(init.exprs):
+                raise NotImplementedError("too many initializers for array")
+            return
         else:
             raise NotImplementedError("arrays must be initialized with a {...} list or a string literal")
-        if len(items) > count:
-            raise NotImplementedError(f"too many initializers for array '{node.name}'")
         for i in range(count):
             elem_addr = addr + i * elem
             self.addr_sizes[elem_addr] = elem
@@ -3819,8 +3917,6 @@ class Compiler:
                     self.emit_copy(self.gen_expr(item), elem_addr)
                     continue
                 self.emit_store_const(elem_addr, elem, value)
-            elif not self.at_global_scope:  # globals start zeroed; locals must be cleared like C does
-                self.emit_store_const(elem_addr, elem, 0)
 
     def register_struct(self, name, struct_node):
         if name is None:
@@ -3854,55 +3950,87 @@ class Compiler:
         for _, child in node.children():
             self.register_aggregate_definitions(child)
 
-    def gen_aggregate_init(self, init, addr, aggregate):
-        if not isinstance(init, c_ast.InitList):
-            raise NotImplementedError("aggregate initializers must use {...}")
+    def is_aggregate_initializer_type(self, type_node):
+        return isinstance(type_node, c_ast.ArrayDecl) or self.resolve_struct_type(type_node) is not None
+
+    def gen_initializer(self, init, addr, type_node, array_count=None):
+        if isinstance(type_node, c_ast.ArrayDecl):
+            self.gen_array_init(init, addr, type_node, array_count)
+            return
+
+        aggregate = self.canonical_aggregate(type_node) if self.is_aggregate_node(type_node) else \
+            self.resolve_struct_type(type_node)
+        if aggregate is not None:
+            if not isinstance(init, c_ast.InitList):
+                raise NotImplementedError("aggregate initializers must use {...}")
+            consumed = self.gen_aggregate_values(init.exprs, 0, aggregate, addr)
+            if consumed < len(init.exprs):
+                raise NotImplementedError(
+                    f"too many initializer values for {type(aggregate).__name__.lower()} "
+                    f"'{aggregate.name or ''}'"
+                )
+            return
+
+        if isinstance(init, c_ast.InitList):
+            if len(init.exprs) > 1:
+                raise NotImplementedError("scalar initializer has too many values")
+            if not init.exprs:
+                return
+            init = init.exprs[0]
+
+        value_size = self.type_size(type_node)
+        self.addr_sizes[addr] = value_size
+        self.addr_formats[addr] = self.type_format(type_node)
+        if self.store_int_constant(init, addr):
+            return
+        self.emit_copy(self.gen_expr(init), addr)
+
+    def gen_aggregate_values(self, values, index, type_node, addr, array_count=None):
+        if isinstance(type_node, c_ast.ArrayDecl):
+            elem_type = type_node.type
+            elem_size = self.type_size(elem_type)
+            count = array_count
+            if count is None:
+                count = self.const_value(type_node.dim, "array size")
+            for element_index in range(count):
+                if index >= len(values):
+                    break
+                element_addr = addr + element_index * elem_size
+                value = values[index]
+                if isinstance(value, c_ast.InitList):
+                    self.gen_initializer(value, element_addr, elem_type)
+                    index += 1
+                elif self.is_aggregate_initializer_type(elem_type):
+                    index = self.gen_aggregate_values(values, index, elem_type, element_addr)
+                else:
+                    self.gen_initializer(value, element_addr, elem_type)
+                    index += 1
+            return index
+
+        aggregate = self.canonical_aggregate(type_node) if self.is_aggregate_node(type_node) else \
+            self.resolve_struct_type(type_node)
+        if not self.is_aggregate_node(aggregate):
+            raise NotImplementedError(f"unsupported aggregate type '{type(aggregate).__name__}'")
         fields = [field for field in (aggregate.decls or []) if field.name is not None]
-        values = list(init.exprs)
         if isinstance(aggregate, c_ast.Union):
             fields = fields[:1]
-            values = values[:1]
-        if len(values) > len(fields):
-            raise NotImplementedError(
-                f"too many initializer values for {type(aggregate).__name__.lower()} "
-                f"'{aggregate.name or ''}' ({len(values)} values for {len(fields)} members)"
-            )
-
-        for field, value in zip(fields, values):
+        for field in fields:
+            if index >= len(values):
+                break
             field_addr = addr + self.struct_field_info(aggregate, field.name)["offset"]
-            nested = self.resolve_struct_type(field.type)
-            if nested is not None:
-                self.gen_aggregate_init(value, field_addr, nested)
-                continue
-            if isinstance(field.type, c_ast.ArrayDecl):
-                if not isinstance(value, c_ast.InitList):
-                    raise NotImplementedError("array members in aggregate initializers require {...}")
-                elem_size = self.type_size(field.type.type)
-                for index, item in enumerate(value.exprs):
-                    if field.type.dim is not None and index >= self.const_value(field.type.dim, "array size"):
-                        raise NotImplementedError("too many values for aggregate array member")
-                    element_addr = field_addr + index * elem_size
-                    nested_elem = self.resolve_struct_type(field.type.type)
-                    if nested_elem is not None:
-                        self.gen_aggregate_init(item, element_addr, nested_elem)
-                        continue
-                    self.addr_sizes[element_addr] = elem_size
-                    self.addr_formats[element_addr] = self.type_format(field.type.type)
-                    if self.store_int_constant(item, element_addr):
-                        continue
-                    self.emit_copy(self.gen_expr(item), element_addr)
-                continue
-
+            value = values[index]
             if isinstance(value, c_ast.InitList):
-                if len(value.exprs) != 1:
-                    raise NotImplementedError("scalar aggregate member initializer needs one value")
-                value = value.exprs[0]
-            field_size = self.type_size(field.type)
-            self.addr_sizes[field_addr] = field_size
-            self.addr_formats[field_addr] = self.type_format(field.type)
-            if self.store_int_constant(value, field_addr):
-                continue
-            self.emit_copy(self.gen_expr(value), field_addr)
+                self.gen_initializer(value, field_addr, field.type)
+                index += 1
+            elif self.is_aggregate_initializer_type(field.type):
+                index = self.gen_aggregate_values(values, index, field.type, field_addr)
+            else:
+                self.gen_initializer(value, field_addr, field.type)
+                index += 1
+        return index
+
+    def gen_aggregate_init(self, init, addr, aggregate):
+        self.gen_initializer(init, addr, aggregate)
 
     def gen_decl(self, node):
         t = node.type
@@ -3950,15 +4078,20 @@ class Compiler:
                 if elem_bytes != TYPE_BYTES["char"]:
                     raise NotImplementedError("string initializers require const char arrays")
                 values = self.string_bytes(node.init) + [0]
+                relocations = []
             elif isinstance(node.init, c_ast.InitList):
-                values = self.flatten_const_values(node.init, t.type)
+                if self.resolve_struct_type(t.type) is not None:
+                    values, relocations = self.flatten_const_aggregate_values(node.init, t.type)
+                else:
+                    values = self.flatten_const_values(node.init, t.type)
+                    relocations = []
             else:
                 raise NotImplementedError("const arrays need a {...} list or string initializer")
             count = self.const_value(t.dim, "array size") if t.dim is not None else len(values)
             if len(values) > count:
                 raise NotImplementedError(f"const array '{node.name}' has too many initializers")
             values.extend([0] * (count - len(values)))
-            self.add_const_array(node.name, elem_bytes, values, t)
+            self.add_const_array(node.name, elem_bytes, values, t, relocations)
             return
 
         if isinstance(t, c_ast.TypeDecl) and self.is_const_decl(node) and node.init is not None:
@@ -4004,7 +4137,12 @@ class Compiler:
             return
         after_alloc = self.next_addr  # temporaries used by the initializer are freed afterwards
         if elem_for_array is not None:
-            self.gen_array_init(node, addr, elem_for_array, size // elem_for_array)
+            if not self.at_global_scope:
+                self.emit_set_const(RA, addr)
+                self.emit_set_const(RB, 0)
+                self.emit_set_const(RC, size)
+                self.emit("memset", RA, RB, RC)
+            self.gen_array_init(node.init, addr, t, size // elem_for_array)
         else:
             if ptr_pointee is not None:
                 self.check_not_rom(node.init)
